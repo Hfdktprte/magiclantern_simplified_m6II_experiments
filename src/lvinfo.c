@@ -19,8 +19,20 @@ static GUARDED_BY(lvinfo_sem)   struct lvinfo_item * _info_items[MAX_ITEMS];
 static GUARDED_BY(lvinfo_sem)   int _info_items_count = 0;
 static GUARDED_BY(lvinfo_sem)   int layout_dirty = 0;
 
+/*
+ * On M6 II, keep both ML info bars on the same compact font.
+ * The generic LVInfo engine normally promotes a bar back to FONT_MED_LARGE
+ * whenever a reflow decides there is enough room.  Since top and bottom bars
+ * have different item populations, mode/menu/recording transitions can make
+ * only the bottom bar grow, producing mismatched text sizes.
+ */
+#ifdef CONFIG_M6II
+static GUARDED_BY(lvinfo_sem)   int default_font = FONT_MED | FONT_ALIGN_CENTER;
+static GUARDED_BY(lvinfo_sem)   int small_font = FONT_MED | FONT_ALIGN_CENTER;
+#else
 static GUARDED_BY(lvinfo_sem)   int default_font = FONT_MED_LARGE | FONT_ALIGN_CENTER;   /* used in normal situations */
 static GUARDED_BY(lvinfo_sem)   int small_font = FONT_MED | FONT_ALIGN_CENTER;           /* used if the layout gets really tight */
+#endif
 
 /* fixme: false thread safety warning
  * when called from INIT_FUNC's, the semaphore may not be initialized yet
