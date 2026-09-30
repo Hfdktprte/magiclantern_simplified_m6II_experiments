@@ -156,6 +156,9 @@ static CONFIG_INT("raw.dolly", dolly_mode, 0);
 static CONFIG_INT("raw.preview", preview_mode, 0);
 static CONFIG_INT("raw.kill.gd", kill_gd, 0);
 static CONFIG_INT("raw.rec.timer.style", rec_timer_style, 0);
+static CONFIG_INT("raw.rec.timer.rate", rec_timer_rate, 0);
+#define REC_RATE_ORIGINAL 0
+#define REC_RATE_ACCURATE 1
 #define PREVIEW_AUTO   (preview_mode == 0)
 #define PREVIEW_CANON  (preview_mode == 1)
 #define PREVIEW_ML     (preview_mode == 2)
@@ -364,6 +367,8 @@ static volatile                 int buffer_full = 0;                /* true when
 static GUARDED_BY(RawRecTask)   char chunk_filename[CARD_COUNT][FIO_MAX_PATH_LENGTH] = {0};          /* file name for current movie chunk */
 static GUARDED_BY(RawRecTask)   int64_t written_total[CARD_COUNT] = {0};          /* how many bytes we have written in this movie */
 static GUARDED_BY(RawRecTask)   int64_t written_chunk[CARD_COUNT] = {0};          /* same for current chunk */
+static volatile uint64_t captured_video_bytes = 0;                                /* completed VIDF bytes, including frames still queued in RAM */
+static volatile uint32_t recording_rate_start_ms = 0;                             /* wall-clock start for Accurate HUD rate */
 static GUARDED_BY(RawRecTask)   int writing_time[CARD_COUNT] = {0};               /* time spent by raw_video_rec_task in FIO_WriteFile calls */
 static GUARDED_BY(RawRecTask)   int idle_time[CARD_COUNT] = {0};                  /* time spent by raw_video_rec_task doing something else */
 static volatile                 uint32_t edmac_active = 0;
@@ -2128,6 +2133,28 @@ void show_recording_status()
         }
     }
 
+    /*
+     * Optional HUD-only stream rate.
+     * Original keeps the historical written_total / FIO_WriteFile-time value.
+     * Accurate uses completed VIDF bytes (including queued RAM frames) divided
+     * by real elapsed recording time. Internal measured_write_speed above stays
+     * untouched because buffer prediction needs actual card-write throughput.
+     */
+    int accurate_rate_x10 = 0;
+    if (rec_timer_rate == REC_RATE_ACCURATE &&
+        recording_rate_start_ms &&
+        captured_video_bytes)
+    {
+        uint32_t elapsed_ms = get_ms_clock() - recording_rate_start_ms;
+        if (elapsed_ms > 0)
+        {
+            accurate_rate_x10 = (int)(
+                (captured_video_bytes * 10000ULL) /
+                ((uint64_t) elapsed_ms * 1024ULL * 1024ULL)
+            );
+        }
+    }
+
     /* Determine if we should redraw */
     if (!RAW_IS_IDLE && liveview_display_idle())
     {
@@ -2208,7 +2235,14 @@ void show_recording_status()
                     if (writing_time[i])
                     {
                         char msg[64];
-                        snprintf(msg, sizeof(msg), "%d.%01dMB/s", speed[i]/10, speed[i]%10);
+                        int display_speed_x10 =
+                            (rec_timer_rate == REC_RATE_ACCURATE && i == 0 && accurate_rate_x10 > 0)
+                                ? accurate_rate_x10
+                                : speed[i];
+
+                        snprintf(msg, sizeof(msg), "%d.%01dMB/s",
+                                 display_speed_x10 / 10,
+                                 display_speed_x10 % 10);
                         if (idle_time[i])
                         {
                             if (idle_percent[i])
@@ -2686,6 +2720,11 @@ void FAST pre_record_discard_frame()
         {
             if (slots[i].frame_number == pre_record_first_frame)
             {
+                if (captured_video_bytes >= (uint64_t) slots[i].size)
+                    captured_video_bytes -= slots[i].size;
+                else
+                    captured_video_bytes = 0;
+
                 free_slot(i);
                 frame_count--;
             }
@@ -3070,6 +3109,13 @@ static void compress_task()
         
         /* mark it as completed */
         slots[slot_index].status = SLOT_FULL;
+
+        /*
+         * Count what this VIDF will contribute to the movie, even while it is
+         * still queued in RAM.  This is deliberately independent from card
+         * write timing, so Accurate reflects the recording stream itself.
+         */
+        captured_video_bytes += slots[slot_index].size;
     }
 }
 
@@ -3609,6 +3655,8 @@ void raw_video_rec_task(uint32_t card_index)
 
     if (card_index == 0)
     {
+        captured_video_bytes = 0;
+        recording_rate_start_ms = 0;
         // We are main task, do init
 
         // Make sure preview or raw updates are not running.
@@ -3734,6 +3782,7 @@ void raw_video_rec_task(uint32_t card_index)
         set_recording_custom(CUSTOM_RECORDING_RAW);
 
         /* this will enable the vsync CBR and the other task(s) */
+        recording_rate_start_ms = get_ms_clock();
         raw_recording_state = pre_record ? RAW_PRE_RECORDING : RAW_RECORDING;
     }
     else if (card_index == 1)
@@ -4928,6 +4977,15 @@ static struct menu_entry recording_timer_menu[] = {
                  "On screen: larger recording status with transfer-rate information.\n"
                  "Kill global draw ON always uses On screen.",
     },
+    {
+        .name = "Rec. Time Rate",
+        .priv = &rec_timer_rate,
+        .max = 1,
+        .choices = CHOICES("Original", "Accurate"),
+        .help = "Choose the MB/s value shown under the on-screen recording timer.",
+        .help2 = "Original: card throughput while FIO is actively writing.\n"
+                 "Accurate: captured MLV video bytes divided by elapsed recording time.",
+    },
 };
 
 static struct lvinfo_item info_items[] = {
@@ -5098,6 +5156,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(preview_mode)
     MODULE_CONFIG(kill_gd)
     MODULE_CONFIG(rec_timer_style)
+    MODULE_CONFIG(rec_timer_rate)
     MODULE_CONFIG(use_srm_memory)
     MODULE_CONFIG(small_hacks)
     MODULE_CONFIG(warm_up)
