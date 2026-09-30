@@ -1136,6 +1136,11 @@ int get_under_and_over_exposure(int thr_lo, int thr_hi, int* under, int* over)
 #define ZEBRA_COLOR_WORD_SOLID(x) ( (x) | (x)<<8 | (x)<<16 | (x)<<24 )
 static int zebra_rgb_color(int underexposed, int clipR, int clipG, int clipB, int y)
 {
+#ifdef CONFIG_M6II
+    if (zebra_draw == 1)
+        return zebra_rgb_solid_color(underexposed, clipR, clipG, clipB);
+#endif
+
     if (underexposed) return zebra_color_word_row(79, y);
     
     switch ((clipR ? 4 : 0) |
@@ -1331,7 +1336,12 @@ static int get_focus_color(int thr, int d)
 static inline int zebra_color_word_row(int c, int y)
 {
     if (!c) return 0;
-    
+
+#ifdef CONFIG_M6II
+    if (zebra_draw == 1)
+        return ZEBRA_COLOR_WORD_SOLID(c);
+#endif
+
     uint32_t cw = 0;
     switch(y % 4)
     {
@@ -2171,6 +2181,11 @@ clrscr_mirror( void )
 static MENU_UPDATE_FUNC(zebra_draw_display)
 {
     unsigned z = MENU_CURRENT_VALUE;
+
+#ifdef CONFIG_M6II
+    MENU_SET_VALUE(z == 1 ? "Solid" : z == 2 ? "See Through" : "Off");
+    return;
+#endif
     
     int over_disabled = (zebra_level_hi > 100);
     int under_disabled = (zebra_level_lo == 0);
@@ -2977,7 +2992,12 @@ struct menu_entry zebra_menus[] = {
         .name = "Zebras",
         .priv       = &zebra_draw,
         .update     = zebra_draw_display,
+        #ifdef CONFIG_M6II
+        .max = 2,
+        .choices = (const char *[]) {"Off", "Solid", "See Through"},
+        #else
         .max = 1,
+        #endif
         .help = "Zebra stripes: show overexposed or underexposed areas.",
         .depends_on = DEP_GLOBAL_DRAW | DEP_EXPSIM,
         .children =  (struct menu_entry[]) {
