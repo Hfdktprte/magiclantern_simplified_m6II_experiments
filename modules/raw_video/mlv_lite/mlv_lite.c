@@ -2035,6 +2035,44 @@ static LVINFO_UPDATE_FUNC(recording_status)
     prev_color = item->color_bg = update_status(buffer, sizeof(buffer));
 }
 
+/*
+ * M6 II uses an RGBA compositor for ML overlays. COLOR_BG_DARK maps to
+ * transparent there, so using it as a font background punches rectangular
+ * holes through crop masks/black framing. Preserve the existing overlay under
+ * the on-screen status and draw only foreground glyphs instead.
+ */
+#define M6II_REC_STATUS_X 500
+#define M6II_REC_STATUS_Y 40
+#define M6II_REC_STATUS_W 220
+#define M6II_REC_STATUS_H 64
+
+static uint8_t m6ii_rec_status_background[M6II_REC_STATUS_W * M6II_REC_STATUS_H];
+static int m6ii_rec_status_background_valid = 0;
+
+static void m6ii_rec_status_background_update(int restore)
+{
+    uint8_t *vram = bmp_vram();
+    if (!vram)
+        return;
+
+    for (int y = 0; y < M6II_REC_STATUS_H; y++)
+    {
+        uint8_t *screen = vram +
+            (M6II_REC_STATUS_Y + y) * BMPPITCH +
+            M6II_REC_STATUS_X;
+        uint8_t *saved = m6ii_rec_status_background +
+            y * M6II_REC_STATUS_W;
+
+        if (restore)
+            memcpy(screen, saved, M6II_REC_STATUS_W);
+        else
+            memcpy(saved, screen, M6II_REC_STATUS_W);
+    }
+
+    if (restore)
+        ml_refresh_display_needed = 1;
+}
+
 static void draw_recording_status_top_right()
 {
     char status[24];
@@ -2058,6 +2096,11 @@ static REQUIRES(ShootTask)
 void show_recording_status()
 {
     static int auxrec = INT_MIN;
+
+    if (RAW_IS_IDLE)
+    {
+        m6ii_rec_status_background_valid = 0;
+    }
     int redraw_interval = (show_graph == 2) ? 50 : 1000;
     if (!should_run_polling_action(redraw_interval, &auxrec))
     {
@@ -2116,6 +2159,24 @@ void show_recording_status()
                 int rl_y = 40;
                 int rl_icon_width=0;
 
+                /*
+                 * On M6 II, restore the pristine overlay region from before the
+                 * previous status draw. This removes old glyphs without clearing
+                 * the crop mask or exposing the preview layer underneath.
+                 */
+                if (cam_m6ii)
+                {
+                    if (m6ii_rec_status_background_valid)
+                    {
+                        m6ii_rec_status_background_update(1);
+                    }
+                    else
+                    {
+                        m6ii_rec_status_background_update(0);
+                        m6ii_rec_status_background_valid = 1;
+                    }
+                }
+
                 /* Use the same status as the LVInfo indicator */
                 char status[16];
                 int rl_color = update_status(status, sizeof(status));
@@ -2131,7 +2192,11 @@ void show_recording_status()
 
                 /* Display the Status */
                 bmp_printf(
-                    FONT(FONT_MED, COLOR_WHITE, COLOR_BG_DARK),
+                    FONT(
+                        FONT_MED,
+                        COLOR_WHITE,
+                        cam_m6ii ? NO_BG_ERASE : COLOR_BG_DARK
+                    ),
                     rl_x+rl_icon_width+5, rl_y+5,
                     status
                 );
@@ -2155,7 +2220,12 @@ void show_recording_status()
                                 STR_APPEND(msg,", %dms idle", idle_time[i]);
                             }
                         }
-                        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BG_DARK),
+                        bmp_printf(
+                                   FONT(
+                                       FONT_SMALL,
+                                       COLOR_WHITE,
+                                       cam_m6ii ? NO_BG_ERASE : COLOR_BG_DARK
+                                   ),
                                    rl_x + rl_icon_width + 5,
                                    rl_y + 5 + font_med.height + font_small.height * i,
                                    "%s  ", msg);

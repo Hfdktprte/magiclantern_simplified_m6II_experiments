@@ -480,6 +480,24 @@ compute_audio_levels(
                      )
 {
     struct audio_level * const level = &audio_levels[ch];
+
+#ifdef CONFIG_M6II
+    /*
+     * The M6 II 119.9/120 fps movie mode does not record audio.
+     * Keep ML's meters visible but pinned to zero instead of displaying
+     * meaningless activity from the audio hardware in this mode.
+     */
+    if (is_movie_mode() &&
+        video_mode_fps_x100 >= 11900 &&
+        video_mode_fps_x100 <= 12100)
+    {
+        level->last = 0;
+        level->avg = 0;
+        level->peak = 0;
+        level->peak_fast = 0;
+        return;
+    }
+#endif
     
     int raw = audio_read_level( ch );
     if( raw < 0 )

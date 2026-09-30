@@ -3073,10 +3073,29 @@ static LVINFO_UPDATE_FUNC(fps_update)
         int f = fps_get_current_x1000();
         if (f == 0)
             return;
-        snprintf(buffer, sizeof(buffer), 
-            "%2d.%03d", 
-            f / 1000, f % 1000
-        );
+
+        /*
+         * Keep the top-bar FPS item compact at 100+ fps.
+         * Three decimals turn 119.880 into a 7-character value, which can
+         * make LVInfo squeeze/drop the FPS item when the top bar is crowded.
+         * One decimal is plenty at these frame rates and rounds NTSC 119.88
+         * to the familiar 119.9 display.
+         */
+        if (f >= 100000)
+        {
+            int fps_x10 = (f + 50) / 100;
+            snprintf(buffer, sizeof(buffer),
+                "%d.%d",
+                fps_x10 / 10, fps_x10 % 10
+            );
+        }
+        else
+        {
+            snprintf(buffer, sizeof(buffer),
+                "%2d.%03d",
+                f / 1000, f % 1000
+            );
+        }
     }
 }
 
