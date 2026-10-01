@@ -25,6 +25,7 @@
 #include <property.h>
 #include <bmp.h>
 #include <config.h>
+#include <menu.h>
 #include <consts.h>
 #include <lens.h>
 #include <edmac.h>
@@ -120,6 +121,47 @@ int _FIO_GetFileSize(const char * filename, uint32_t * size){
     *size = size64[0]; //return "lower" part
     return code;
 }
+
+
+/** M6 II SD bus information **/
+
+extern int SdSDGetUHSMode(int card, int *mode);
+
+static MENU_UPDATE_FUNC(m6ii_sd_bus_info_update)
+{
+    int mode = -1;
+
+    if (SdSDGetUHSMode(0, &mode) != 0)
+    {
+        MENU_SET_VALUE("Unknown");
+        return;
+    }
+
+    if (mode == 2)
+        MENU_SET_VALUE("UHS-II");
+    else if (mode == 1)
+        MENU_SET_VALUE("UHS-I");
+    else
+        MENU_SET_VALUE("Unknown (%d)", mode);
+}
+
+static struct menu_entry m6ii_sd_bus_info_menu[] =
+{
+    {
+        .name = "SD Bus Info",
+        .update = m6ii_sd_bus_info_update,
+        .icon_type = IT_ALWAYS_ON,
+        .help = "Current SD bus mode selected automatically by Canon.",
+    },
+};
+
+static void m6ii_sd_bus_info_init(void)
+{
+    menu_add("Debug", m6ii_sd_bus_info_menu, COUNT(m6ii_sd_bus_info_menu));
+}
+
+INIT_FUNC("m6ii_sd_bus_info", m6ii_sd_bus_info_init);
+
 
 /** WRONG: temporary overrides to get CONFIG_HELLO_WORLD working **/
 
