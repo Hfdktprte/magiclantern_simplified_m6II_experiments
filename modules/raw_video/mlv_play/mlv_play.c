@@ -37,6 +37,7 @@
 #include <timer.h>
 #include <shoot.h>
 #include <compositor.h>
+#include <fio-ml.h>
 
 #include <string.h>
 
@@ -544,6 +545,14 @@ static int mlv_play_delete()
     }
 
     mlv_playlist_delete(current);
+
+    /*
+     * All MLV chunks have now been removed successfully. Canon does not
+     * refresh PROP_FREE_SPACE_B for ML deletes on M6 II, so update the same
+     * cached free-space value used by the LiveView top bar before returning
+     * from playback.
+     */
+    refresh_card_free_space(get_shooting_card());
 
     if(strlen(next.fullPath))
     {

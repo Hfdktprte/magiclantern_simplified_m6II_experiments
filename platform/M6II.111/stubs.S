@@ -75,6 +75,9 @@ THUMB_FN(0xe057a8ea, _FIO_GetFileSize64)
 /** M6 II SD / UHS mode information (1.1.1 / ROM 5.9.2) **/
 THUMB_FN(0xe01790aa, SdSDGetUHSMode)
 
+/** M6 II live filesystem free-space query **/
+THUMB_FN(0xe057c68c, M6II_GetFreeClusters)
+
 /** Bitmap **/
 DATA_PTR(0x78c78, bmp_vram_info)  // via EOS RP.
 

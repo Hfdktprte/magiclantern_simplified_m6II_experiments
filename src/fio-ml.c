@@ -68,9 +68,37 @@ struct card_info* get_card(int cardId)
     return &available_cards[cardId];
 }
 
+#ifdef CONFIG_M6II
+/*
+ * M6 II does not refresh PROP_FREE_SPACE_B after MLV Lite writes.
+ * Keep normal display reads cache-only; this helper refreshes that cache
+ * explicitly from Canon's live free-cluster query after recording has ended.
+ */
+extern int M6II_GetFreeClusters(const char *drive_path, uint32_t *free_clusters);
+#endif
+
 int get_free_space_32k(const struct card_info* card)
 {
     return card->free_space_raw * (card->cluster_size>>10) / (32768>>10);
+}
+
+int refresh_card_free_space(struct card_info *card)
+{
+#ifdef CONFIG_M6II
+    if (!card || !card->drive_letter)
+        return -1;
+
+    char drive_path[4] = { card->drive_letter[0], ':', '/', '\0' };
+    uint32_t free_clusters = 0;
+    int rc = M6II_GetFreeClusters(drive_path, &free_clusters);
+
+    if (rc == 0)
+        card->free_space_raw = free_clusters;
+
+    return rc;
+#else
+    return -1;
+#endif
 }
 
 

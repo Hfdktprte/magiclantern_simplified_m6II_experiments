@@ -4236,6 +4236,16 @@ cleanup:
 
     if (card_index == 0) // avoid cleaning up twice on dual slot cams
     {
+        /*
+         * M6 II does not update PROP_FREE_SPACE_B after MLV writes.
+         * The final chunk is closed (and any failed empty file removed) above.
+         * Refresh the existing ML cache now, while the recorder is still not
+         * idle and before the UI is unlocked, so this can never overlap the
+         * start of the next recording.
+         */
+        if (cam_m6ii)
+            refresh_card_free_space(get_shooting_card());
+
         take_semaphore(settings_sem, 0);
         free_buffers();
         restore_bit_depth();

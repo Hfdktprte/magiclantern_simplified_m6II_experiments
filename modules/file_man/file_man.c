@@ -11,6 +11,7 @@
 #include <beep.h>
 #include <console.h>
 #include <powersave.h>
+#include <fio-ml.h>
 #include "file_man.h"
 
 
@@ -823,6 +824,8 @@ MFILE_SEM (
     {
         delete_confirm_flag = 0;
         
+        int deleted_any = 0;
+
         for (FILES_LIST *mf = mfile_root->next; mf; mf = mf->next)
         {
             if (streq(mf->name + 1, ":/AUTOEXEC.BIN"))
@@ -830,8 +833,18 @@ MFILE_SEM (
                 beep();
                 continue;
             }
-            FIO_RemoveFile(mf->name);
+
+            if (FIO_RemoveFile(mf->name) == 0)
+                deleted_any = 1;
         }
+
+        /*
+         * M6 II's Canon free-space property is not refreshed after ML file
+         * deletes. Refresh ML's existing cache once after the complete delete
+         * operation, never from the LiveView drawing path.
+         */
+        if (deleted_any)
+            refresh_card_free_space(get_shooting_card());
         
         mfile_clean_all();
         BrowseUp();
