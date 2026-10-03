@@ -4976,6 +4976,75 @@ static void m6ii_raw_preview_task(void *unused)
         compositor_preview_set_enabled(0);
 }
 
+/*
+ * M6 II read-only rolling-shutter diagnostic.
+ *
+ * get_current_tg_freq() is derived from Timer A and the measured M6 II
+ * timing-generator base clock in fps-engio.c.  No timing registers are
+ * written here.
+ */
+extern int get_current_tg_freq(void);
+
+static MENU_UPDATE_FUNC(m6ii_rolling_shutter_update)
+{
+    if (!cam_m6ii)
+    {
+        MENU_SET_VALUE("N/A");
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "M6 II only.");
+        return;
+    }
+
+    if (!lv)
+    {
+        MENU_SET_VALUE("N/A");
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Enter LiveView to read sensor timing.");
+        return;
+    }
+
+    int tg_freq = get_current_tg_freq();
+    if (tg_freq <= 0 || res_x <= 0 || res_y <= 0)
+    {
+        MENU_SET_VALUE("N/A");
+        MENU_SET_WARNING(MENU_WARN_ADVICE,
+            "Enable RAW video and select a recording resolution first.");
+        return;
+    }
+
+    /*
+     * Same calculation used by the core FPS rolling-shutter display:
+     *   line time = Timer A / timing-generator clock
+     *   rolling shutter = line time * selected RAW vertical resolution
+     *
+     * get_current_tg_freq() uses the x1000 convention from fps-engio.c,
+     * therefore 1e12 / value gives nanoseconds per line.
+     */
+    uint32_t line_ns = (uint32_t)(1000000000000ULL / (uint32_t)tg_freq);
+    uint32_t rolling_us = (uint32_t)(((uint64_t)line_ns * (uint32_t)res_y + 500) / 1000);
+
+    MENU_SET_VALUE("%d.%03d ms",
+        rolling_us / 1000,
+        rolling_us % 1000);
+
+    MENU_SET_RINFO("%dx%d", res_x, res_y);
+
+    MENU_SET_WARNING(MENU_WARN_INFO,
+        "%dx%d: %d.%03d " SYM_MICRO "s/line, rolling shutter %d.%03d ms.",
+        res_x, res_y,
+        line_ns / 1000, line_ns % 1000,
+        rolling_us / 1000, rolling_us % 1000);
+}
+
+static struct menu_entry m6ii_rolling_shutter_menu[] =
+{
+    {
+        .name = "Rolling Shutter",
+        .update = m6ii_rolling_shutter_update,
+        .icon_type = IT_ALWAYS_ON,
+        .help = "Read-only M6 II sensor readout timing for the selected RAW video resolution.",
+        .help2 = "Shows selected RAW resolution, line readout time and total rolling-shutter readout time.",
+    },
+};
+
 static struct menu_entry recording_timer_menu[] = {
     {
         .name = "Rec. Timer Style",
@@ -5077,6 +5146,9 @@ static unsigned int raw_rec_init()
 
     menu_add("Movie", raw_video_menu, COUNT(raw_video_menu));
     menu_add("Overlay", recording_timer_menu, COUNT(recording_timer_menu));
+
+    if (cam_m6ii)
+        menu_add("Debug", m6ii_rolling_shutter_menu, COUNT(m6ii_rolling_shutter_menu));
 
     /* hack: force proper alignment in menu */
     raw_video_menu->children->parent_menu->split_pos = 15;
