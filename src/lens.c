@@ -2955,6 +2955,7 @@ static LVINFO_UPDATE_FUNC(disp_preset_update)
     }
 }
 
+extern int SdSDGetUHSMode(int card, int *mode); extern int m6ii_sd_bus_info_liveview;
 static LVINFO_UPDATE_FUNC(picq_update)
 {
     LVINFO_BUFFER(16);
@@ -3023,6 +3024,13 @@ static LVINFO_UPDATE_FUNC(picq_update)
         }
         item->color_fg = raw_lv == 1 ? COLOR_GREEN1 : COLOR_GRAY(20);
     }
+#ifdef CONFIG_M6II
+    if (is_movie_mode() && m6ii_sd_bus_info_liveview) {
+        static int sd_mode = -1;
+        if (sd_mode != 1 && sd_mode != 2) SdSDGetUHSMode(0, &sd_mode);
+        if (sd_mode == 1 || sd_mode == 2) { snprintf(buffer, sizeof(buffer), sd_mode == 2 ? "UHS II" : "UHS I"); item->color_fg = COLOR_WHITE; }
+    }
+#endif
 }
 
 static LVINFO_UPDATE_FUNC(alo_htp_update)

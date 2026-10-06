@@ -126,6 +126,7 @@ int _FIO_GetFileSize(const char * filename, uint32_t * size){
 /** M6 II SD bus information **/
 
 extern int SdSDGetUHSMode(int card, int *mode);
+CONFIG_INT("m6ii.sd_bus_info.liveview", m6ii_sd_bus_info_liveview, 0);
 
 static MENU_UPDATE_FUNC(m6ii_sd_bus_info_update)
 {
@@ -138,9 +139,9 @@ static MENU_UPDATE_FUNC(m6ii_sd_bus_info_update)
     }
 
     if (mode == 2)
-        MENU_SET_VALUE("UHS-II");
+        MENU_SET_VALUE("UHS II");
     else if (mode == 1)
-        MENU_SET_VALUE("UHS-I");
+        MENU_SET_VALUE("UHS I");
     else
         MENU_SET_VALUE("Unknown (%d)", mode);
 }
@@ -150,8 +151,9 @@ static struct menu_entry m6ii_sd_bus_info_menu[] =
     {
         .name = "SD Bus Info",
         .update = m6ii_sd_bus_info_update,
-        .icon_type = IT_ALWAYS_ON,
+        .icon_type = IT_SUBMENU,
         .help = "Current SD bus mode selected automatically by Canon.",
+        .children = (struct menu_entry[]) { { .name = "Show in LiveView", .priv = &m6ii_sd_bus_info_liveview, .max = 1, .help = "Also show the bus mode on the LiveView top bar." }, MENU_EOL },
     },
 };
 
