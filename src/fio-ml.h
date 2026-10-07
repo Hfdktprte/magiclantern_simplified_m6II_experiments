@@ -159,6 +159,7 @@ extern int FIO_FindNextEx( struct fio_dirent * dirent, struct fio_file * file );
 extern void FIO_FindClose( struct fio_dirent * dirent );
 extern int FIO_RenameFile(const char * src, const char * dst);
 extern int FIO_RemoveFile(const char * filename);
+extern int get_mlv_gcsv_filename(const char * movie_filename, char * gcsv_filename, int max_length);
 extern int FIO_GetFileSize(const char * filename, uint32_t * size);
 extern uint32_t FIO_GetFileSize_direct(const char * filename);   /* todo: use just this one */
 

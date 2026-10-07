@@ -430,6 +430,31 @@ int FIO_GetFileSize(const char * filename, uint32_t * size)
 }
 
 int _FIO_RemoveFile(const char * filename);
+
+int get_mlv_gcsv_filename(const char * movie_filename, char * gcsv_filename, int max_length)
+{
+    if (!movie_filename || !gcsv_filename || max_length <= 0)
+        return 0;
+
+    const char *movie_name = strrchr(movie_filename, '/');
+    movie_name = movie_name ? movie_name + 1 : movie_filename;
+    const char *extension = strrchr(movie_name, '.');
+    if (!extension || strcasecmp(extension, ".MLV"))
+        return 0;
+
+    int base_length = extension - movie_name;
+    const char gyro_dir[] = "A:/ML/Gyro/";
+    int prefix_length = strlen(gyro_dir);
+    if (prefix_length + base_length + 6 > max_length)
+        return 0;
+
+    strcpy(gcsv_filename, gyro_dir);
+    gcsv_filename[0] = movie_filename[0];
+    memcpy(gcsv_filename + prefix_length, movie_name, base_length);
+    strcpy(gcsv_filename + prefix_length + base_length, ".gcsv");
+    return 1;
+}
+
 int FIO_RemoveFile(const char * filename)
 {
     char new_filename[FIO_MAX_PATH_LENGTH];
@@ -439,7 +464,18 @@ int FIO_RemoveFile(const char * filename)
     }
 
     fixup_filename(new_filename, filename, sizeof(new_filename));
-    return _FIO_RemoveFile(new_filename);
+    int result = _FIO_RemoveFile(new_filename);
+
+#ifdef CONFIG_M6II
+    if (result == 0)
+    {
+        char gcsv_filename[FIO_MAX_PATH_LENGTH];
+        if (get_mlv_gcsv_filename(new_filename, gcsv_filename, sizeof(gcsv_filename)))
+            _FIO_RemoveFile(gcsv_filename);
+    }
+#endif
+
+    return result;
 }
 
 struct fio_dirent * _FIO_FindFirstEx(const char * dirname, struct fio_file * file);

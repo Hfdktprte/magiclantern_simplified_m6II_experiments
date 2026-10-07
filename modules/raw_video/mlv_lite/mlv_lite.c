@@ -75,6 +75,7 @@
 #include "timer.h"
 #include "ml-cbr.h"
 #include "../../silent/lossless.h"
+#include <string.h>
 #include "ml-cbr.h"
 
 THREAD_ROLE(RawRecTask);            /* our raw recording task */
@@ -157,6 +158,8 @@ static CONFIG_INT("raw.preview", preview_mode, 0);
 static CONFIG_INT("raw.kill.gd", kill_gd, 0);
 static CONFIG_INT("raw.rec.timer.style", rec_timer_style, 0);
 static CONFIG_INT("raw.rec.timer.rate", rec_timer_rate, 0);
+static CONFIG_INT("raw.m6ii.gyro.log", m6ii_gyro_log_enabled, 0);
+static CONFIG_INT("raw.m6ii.gyro.info", m6ii_gyro_show_save_info, 1);
 #define REC_RATE_ORIGINAL 0
 #define REC_RATE_ACCURATE 1
 #define PREVIEW_AUTO   (preview_mode == 0)
@@ -306,6 +309,181 @@ static GUARDED_BY(GuiMainTask)  int frame_offset_delta_y = 0;
 #define RAW_PRE_RECORDING 4
 
 static volatile int raw_recording_state = RAW_IDLE;
+
+#define M6II_GYRO_INTERVAL_US 1000
+#define M6II_GYRO_MAX_SAMPLES 32768
+#define M6II_GYRO_BIAS_PITCH (-375)
+#define M6II_GYRO_BIAS_YAW   448
+#define M6II_GYRO_BIAS_ROLL  (-13771)
+
+struct m6ii_gyro_sample
+{
+    uint32_t tick;
+    int32_t pitch;
+    int32_t yaw;
+    int32_t roll;
+};
+
+static struct m6ii_gyro_sample *m6ii_gyro_samples = NULL;
+static volatile uint32_t m6ii_gyro_sample_count = 0;
+static volatile int m6ii_gyro_sampling = 0;
+static int m6ii_gyro_started = 0;
+
+static void FAST m6ii_gyro_timer(int last_expiry, void *unused)
+{
+    (void)unused;
+
+    if (!m6ii_gyro_sampling)
+        return;
+
+    uint32_t index = m6ii_gyro_sample_count;
+    if (index >= M6II_GYRO_MAX_SAMPLES)
+    {
+        m6ii_gyro_sampling = 0;
+        return;
+    }
+
+    struct m6ii_gyro_sample *sample = &m6ii_gyro_samples[index];
+    sample->tick = (uint32_t)last_expiry;
+    sample->pitch = *(volatile int32_t *)0xD900132C;
+    sample->yaw   = *(volatile int32_t *)0xD9001330;
+    sample->roll  = *(volatile int32_t *)0xD9001334;
+    m6ii_gyro_sample_count = index + 1;
+
+    SetHPTimerNextTick(last_expiry, M6II_GYRO_INTERVAL_US,
+        m6ii_gyro_timer, m6ii_gyro_timer, NULL);
+}
+
+static void m6ii_gyro_prepare(void)
+{
+    m6ii_gyro_sampling = 0;
+    m6ii_gyro_sample_count = 0;
+    m6ii_gyro_started = 0;
+
+    if (!cam_m6ii || !m6ii_gyro_log_enabled)
+        return;
+
+    m6ii_gyro_samples = malloc(sizeof(*m6ii_gyro_samples) * M6II_GYRO_MAX_SAMPLES);
+    if (!m6ii_gyro_samples)
+        NotifyBox(3000, "Gyro log: no memory");
+}
+
+static void m6ii_gyro_start(void)
+{
+    if (!m6ii_gyro_samples)
+        return;
+
+    m6ii_gyro_started = 1;
+    m6ii_gyro_sampling = 1;
+    if (SetHPTimerAfterNow(M6II_GYRO_INTERVAL_US,
+        m6ii_gyro_timer, m6ii_gyro_timer, NULL) & 1)
+    {
+        m6ii_gyro_sampling = 0;
+        NotifyBox(3000, "Gyro log: timer error");
+    }
+}
+
+static void m6ii_gyro_stop(void)
+{
+    m6ii_gyro_sampling = 0;
+}
+
+static void m6ii_gyro_hide_saved_notification(void *unused)
+{
+    (void)unused;
+    msleep(1000);
+    NotifyBoxHide();
+    msleep(100);
+    BMP_LOCK(clrscr();)
+    redraw();
+}
+
+static int m6ii_gyro_save(const char *movie_filename)
+{
+    int saved = 0;
+
+    if (!m6ii_gyro_samples)
+        return 0;
+
+    msleep(10);
+
+    if (!m6ii_gyro_started || m6ii_gyro_sample_count == 0)
+        goto cleanup;
+
+    if (!movie_filename || !movie_filename[0])
+        goto cleanup;
+
+    char filename[FIO_MAX_PATH_LENGTH];
+    if (!get_mlv_gcsv_filename(movie_filename, filename, sizeof(filename)))
+        goto cleanup;
+
+    const int text_size = 16 * 1024;
+    char *text = malloc(text_size);
+    if (!text)
+    {
+        NotifyBox(3000, "Gyro log: no text buffer");
+        goto cleanup;
+    }
+
+    FILE *file = FIO_CreateFile(filename);
+    if (!file)
+    {
+        NotifyBox(3000, "Gyro log: file error");
+        free(text);
+        goto cleanup;
+    }
+
+    int used = snprintf(text, text_size,
+        "GYROFLOW IMU LOG\n"
+        "version,1.1\n"
+        "id,canon_m6ii\n"
+        "orientation,yxz\n"
+        "tscale,0.001\n"
+        "gscale,0.000174532925199433\n"
+        "ascale,1\n"
+        "t,gx,gy,gz,ax,ay,az\n");
+
+    uint32_t elapsed = 0;
+    uint32_t previous_tick = m6ii_gyro_samples[0].tick;
+    for (uint32_t i = 0; i < m6ii_gyro_sample_count; i++)
+    {
+        struct m6ii_gyro_sample *sample = &m6ii_gyro_samples[i];
+        if (i)
+            elapsed += (sample->tick - previous_tick) & (DIGIC_TIMER_MAX - 1);
+        previous_tick = sample->tick;
+
+        int gx = -(sample->pitch - M6II_GYRO_BIAS_PITCH);
+        int gy = sample->yaw - M6II_GYRO_BIAS_YAW;
+        int gz = sample->roll - M6II_GYRO_BIAS_ROLL;
+        char line[96];
+        int length = snprintf(line, sizeof(line), "%d,%d,%d,%d,0,0,0\n",
+            (int)(elapsed / 1000), gx, gy, gz);
+        if (length <= 0 || length >= (int)sizeof(line))
+            continue;
+
+        if (used + length > text_size)
+        {
+            FIO_WriteFile(file, text, used);
+            used = 0;
+        }
+
+        memcpy(text + used, line, length);
+        used += length;
+    }
+
+    if (used > 0)
+        FIO_WriteFile(file, text, used);
+    FIO_CloseFile(file);
+    free(text);
+    saved = 1;
+
+cleanup:
+    free(m6ii_gyro_samples);
+    m6ii_gyro_samples = NULL;
+    m6ii_gyro_sample_count = 0;
+    m6ii_gyro_started = 0;
+    return saved;
+}
 
 #define RAW_IS_IDLE      (raw_recording_state == RAW_IDLE)
 #define RAW_IS_PREPARING (raw_recording_state == RAW_PREPARING)
@@ -3665,6 +3843,8 @@ void raw_video_rec_task(uint32_t card_index)
         raw_recording_state = RAW_PREPARING;
         give_semaphore(settings_sem);
 
+        m6ii_gyro_prepare();
+
 #ifdef CONFIG_M6II
         /* Clear idle monitoring overlays before RAW recording takes ownership. */
         BMP_LOCK(clrscr();)
@@ -3784,6 +3964,7 @@ void raw_video_rec_task(uint32_t card_index)
         /* this will enable the vsync CBR and the other task(s) */
         recording_rate_start_ms = get_ms_clock();
         raw_recording_state = pre_record ? RAW_PRE_RECORDING : RAW_RECORDING;
+        m6ii_gyro_start();
     }
     else if (card_index == 1)
     {
@@ -4102,6 +4283,7 @@ abort_and_check_early_stop:
     
     /* done, this will stop the vsync CBR and the copying task */
     raw_recording_state = RAW_FINISHING;
+    m6ii_gyro_stop();
     mlv_rec_call_cbr(MLV_REC_EVENT_STOPPING, NULL);
 
     /* wait until the other tasks calm down */
@@ -4251,6 +4433,8 @@ cleanup:
         restore_bit_depth();
         give_semaphore(settings_sem);
 
+        int gyro_saved = m6ii_gyro_save(raw_movie_filename);
+
         /* everything saved, we can unlock the buttons */
         gui_uilock(UILOCK_NONE);
 
@@ -4280,6 +4464,18 @@ cleanup:
         redraw();
 
         mlv_rec_call_cbr(MLV_REC_EVENT_STOPPED, NULL);
+
+        if (gyro_saved && m6ii_gyro_show_save_info)
+        {
+            char filename[FIO_MAX_PATH_LENGTH];
+            if (get_mlv_gcsv_filename(raw_movie_filename, filename, sizeof(filename)))
+            {
+                const char *saved_name = strrchr(filename, '/');
+                NotifyBox(1000, "%s saved", saved_name ? saved_name + 1 : filename);
+                task_create("gyro_notify_hide", 0x1e, 0x800,
+                    m6ii_gyro_hide_saved_notification, NULL);
+            }
+        }
     }
 }
 
@@ -5037,6 +5233,29 @@ static MENU_UPDATE_FUNC(m6ii_rolling_shutter_update)
 static struct menu_entry m6ii_rolling_shutter_menu[] =
 {
     {
+        .name = "Save Gyro data",
+        .select = menu_open_submenu,
+        .help = "Save gyro data for each RAW recording.",
+        .help2 = "Keep Digital IS and lens OIS disabled.",
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Save Gyro data",
+                .priv = &m6ii_gyro_log_enabled,
+                .max = 1,
+                .choices = CHOICES("OFF", "ON"),
+                .help = "Save gyro data for each RAW recording.",
+            },
+            {
+                .name = "Show Save Info",
+                .priv = &m6ii_gyro_show_save_info,
+                .max = 1,
+                .choices = CHOICES("OFF", "ON"),
+                .help = "Show the GCSV saved message for one second.",
+            },
+            MENU_EOL,
+        },
+    },
+    {
         .name = "Rolling Shutter",
         .update = m6ii_rolling_shutter_update,
         .icon_type = IT_ALWAYS_ON,
@@ -5239,6 +5458,8 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(kill_gd)
     MODULE_CONFIG(rec_timer_style)
     MODULE_CONFIG(rec_timer_rate)
+    MODULE_CONFIG(m6ii_gyro_log_enabled)
+    MODULE_CONFIG(m6ii_gyro_show_save_info)
     MODULE_CONFIG(use_srm_memory)
     MODULE_CONFIG(small_hacks)
     MODULE_CONFIG(warm_up)
