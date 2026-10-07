@@ -160,6 +160,10 @@ static CONFIG_INT("raw.rec.timer.style", rec_timer_style, 0);
 static CONFIG_INT("raw.rec.timer.rate", rec_timer_rate, 0);
 static CONFIG_INT("raw.m6ii.gyro.log", m6ii_gyro_log_enabled, 0);
 static CONFIG_INT("raw.m6ii.gyro.info", m6ii_gyro_show_save_info, 1);
+static CONFIG_INT("raw.m6ii.gyro.mode", m6ii_gyro_log_mode, 0);
+#define M6II_GYRO_MODE_UNLIMITED 0
+#define M6II_GYRO_MODE_RAM_400HZ 1
+#define M6II_GYRO_MODE_UNLIMITED_400HZ 2
 #define REC_RATE_ORIGINAL 0
 #define REC_RATE_ACCURATE 1
 #define PREVIEW_AUTO   (preview_mode == 0)
@@ -310,7 +314,8 @@ static GUARDED_BY(GuiMainTask)  int frame_offset_delta_y = 0;
 
 static volatile int raw_recording_state = RAW_IDLE;
 
-#define M6II_GYRO_INTERVAL_US 1000
+#define M6II_GYRO_INTERVAL_US_1000HZ 1000
+#define M6II_GYRO_INTERVAL_US_400HZ 2500
 #define M6II_GYRO_BUFFER_SAMPLES 32768
 #define M6II_GYRO_TEXT_SIZE (16 * 1024)
 #define M6II_GYRO_BIAS_PITCH (-375)
@@ -343,6 +348,7 @@ static volatile uint32_t m6ii_gyro_write_index = 0;
 static volatile uint32_t m6ii_gyro_read_index = 0;
 static volatile int m6ii_gyro_sampling = 0;
 static int m6ii_gyro_started = 0;
+static int m6ii_gyro_active_mode = M6II_GYRO_MODE_UNLIMITED;
 static uint32_t m6ii_gyro_samples_written = 0;
 static uint32_t m6ii_gyro_samples_dropped = 0;
 static int32_t m6ii_gyro_slot = -1;
@@ -365,7 +371,9 @@ static void FAST m6ii_gyro_timer(int last_expiry, void *unused)
         return;
 
     uint32_t index = m6ii_gyro_write_index;
-    if (index - m6ii_gyro_read_index < M6II_GYRO_BUFFER_SAMPLES)
+    uint32_t used = m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ ?
+        index : index - m6ii_gyro_read_index;
+    if (used < M6II_GYRO_BUFFER_SAMPLES)
     {
         volatile struct m6ii_gyro_sample *sample =
             &m6ii_gyro_samples[index % M6II_GYRO_BUFFER_SAMPLES];
@@ -376,9 +384,18 @@ static void FAST m6ii_gyro_timer(int last_expiry, void *unused)
         m6ii_gyro_write_index = index + 1;
     }
     else
+    {
         m6ii_gyro_samples_dropped++;
+        if (m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ)
+        {
+            m6ii_gyro_sampling = 0;
+            return;
+        }
+    }
 
-    SetHPTimerNextTick(last_expiry, M6II_GYRO_INTERVAL_US,
+    int interval = m6ii_gyro_active_mode == M6II_GYRO_MODE_UNLIMITED ?
+        M6II_GYRO_INTERVAL_US_1000HZ : M6II_GYRO_INTERVAL_US_400HZ;
+    SetHPTimerNextTick(last_expiry, interval,
         m6ii_gyro_timer, m6ii_gyro_timer, NULL);
 }
 
@@ -399,17 +416,26 @@ static void m6ii_gyro_prepare(void)
     m6ii_gyro_location_count = 0;
     m6ii_gyro_location_capacity = 0;
     m6ii_gyro_locations_lost = 0;
+    m6ii_gyro_active_mode =
+        m6ii_gyro_log_mode >= M6II_GYRO_MODE_UNLIMITED &&
+        m6ii_gyro_log_mode <= M6II_GYRO_MODE_UNLIMITED_400HZ ?
+        m6ii_gyro_log_mode : M6II_GYRO_MODE_UNLIMITED;
 
     if (!cam_m6ii || !m6ii_gyro_log_enabled)
         return;
 
     m6ii_gyro_samples = malloc(sizeof(*m6ii_gyro_samples) * M6II_GYRO_BUFFER_SAMPLES);
-    m6ii_gyro_locations = malloc(sizeof(*m6ii_gyro_locations) * 8);
-    if (m6ii_gyro_locations)
-        m6ii_gyro_location_capacity = 8;
-    else
-        m6ii_gyro_locations_lost = 1;
-    if (!m6ii_gyro_samples || !m6ii_gyro_locations)
+    if (m6ii_gyro_active_mode != M6II_GYRO_MODE_RAM_400HZ)
+    {
+        m6ii_gyro_locations = malloc(sizeof(*m6ii_gyro_locations) * 8);
+        if (m6ii_gyro_locations)
+            m6ii_gyro_location_capacity = 8;
+        else
+            m6ii_gyro_locations_lost = 1;
+    }
+    if (!m6ii_gyro_samples ||
+        (m6ii_gyro_active_mode != M6II_GYRO_MODE_RAM_400HZ &&
+         !m6ii_gyro_locations))
     {
         NotifyBox(3000, "Gyro log: no memory");
     }
@@ -421,7 +447,9 @@ static void m6ii_gyro_start(const char *movie_filename)
         return;
 
     m6ii_gyro_sampling = 1;
-    if (SetHPTimerAfterNow(M6II_GYRO_INTERVAL_US,
+    int interval = m6ii_gyro_active_mode == M6II_GYRO_MODE_UNLIMITED ?
+        M6II_GYRO_INTERVAL_US_1000HZ : M6II_GYRO_INTERVAL_US_400HZ;
+    if (SetHPTimerAfterNow(interval,
         m6ii_gyro_timer, m6ii_gyro_timer, NULL) & 1)
     {
         m6ii_gyro_sampling = 0;
@@ -3841,7 +3869,8 @@ static void m6ii_gyro_release_slot(int write)
 
 static void m6ii_gyro_pack(int finish)
 {
-    if (!m6ii_gyro_started)
+    if (!m6ii_gyro_started ||
+        m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ)
         return;
 
     while (m6ii_gyro_read_index != m6ii_gyro_write_index)
@@ -3897,6 +3926,39 @@ struct m6ii_gyro_export
     int have_previous_tick;
 };
 
+static int m6ii_gyro_export_sample(
+    const struct m6ii_gyro_sample *sample,
+    struct m6ii_gyro_export *export)
+{
+    if (export->have_previous_tick)
+        export->elapsed_us += (sample->tick - export->previous_tick) &
+            (DIGIC_TIMER_MAX - 1);
+    export->previous_tick = sample->tick;
+    export->have_previous_tick = 1;
+
+    int gx = -(sample->pitch - M6II_GYRO_BIAS_PITCH);
+    int gy = sample->yaw - M6II_GYRO_BIAS_YAW;
+    int gz = sample->roll - M6II_GYRO_BIAS_ROLL;
+    char line[96];
+    int length = snprintf(line, sizeof(line),
+        "%d,%d,%d,%d,0,0,0\n", (int)(export->elapsed_us / 1000),
+        gx, gy, gz);
+    if (length <= 0 || length >= (int)sizeof(line))
+        return 1;
+
+    if (export->text_used + length > M6II_GYRO_TEXT_SIZE)
+    {
+        if (FIO_WriteFile(export->out, export->text,
+            export->text_used) != export->text_used)
+            return 0;
+        export->text_used = 0;
+    }
+    memcpy(export->text + export->text_used, line, length);
+    export->text_used += length;
+    export->exported++;
+    return 1;
+}
+
 static int m6ii_gyro_export_block(FILE *in, struct m6ii_gyro_export *export)
 {
     mlv_hdr_t block_header;
@@ -3930,32 +3992,8 @@ static int m6ii_gyro_export_block(FILE *in, struct m6ii_gyro_export *export)
         {
             struct m6ii_gyro_sample *sample =
                 &((struct m6ii_gyro_sample *)export->read_buffer)[i];
-            if (export->have_previous_tick)
-                export->elapsed_us += (sample->tick - export->previous_tick) &
-                    (DIGIC_TIMER_MAX - 1);
-            export->previous_tick = sample->tick;
-            export->have_previous_tick = 1;
-
-            int gx = -(sample->pitch - M6II_GYRO_BIAS_PITCH);
-            int gy = sample->yaw - M6II_GYRO_BIAS_YAW;
-            int gz = sample->roll - M6II_GYRO_BIAS_ROLL;
-            char line[96];
-            int length = snprintf(line, sizeof(line),
-                "%d,%d,%d,%d,0,0,0\n", (int)(export->elapsed_us / 1000),
-                gx, gy, gz);
-            if (length <= 0 || length >= (int)sizeof(line))
-                continue;
-
-            if (export->text_used + length > M6II_GYRO_TEXT_SIZE)
-            {
-                if (FIO_WriteFile(export->out, export->text,
-                    export->text_used) != export->text_used)
-                    return 0;
-                export->text_used = 0;
-            }
-            memcpy(export->text + export->text_used, line, length);
-            export->text_used += length;
-            export->exported++;
+            if (!m6ii_gyro_export_sample(sample, export))
+                return 0;
         }
         done += batch;
     }
@@ -3974,18 +4012,25 @@ static int m6ii_gyro_save(const char *movie_filename)
     char *text = NULL;
     void *read_buffer = NULL;
     FILE *out = NULL;
+    uint32_t sample_count = m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ ?
+        m6ii_gyro_write_index : m6ii_gyro_samples_written;
 
-    if (!m6ii_gyro_started || !m6ii_gyro_samples_written ||
+    if (!m6ii_gyro_started || !sample_count ||
         !movie_filename || !movie_filename[0] ||
         !get_mlv_gcsv_filename(movie_filename, gcsv_filename, sizeof(gcsv_filename)))
         goto cleanup;
 
-    free((void *)m6ii_gyro_samples);
-    m6ii_gyro_samples = NULL;
+    if (m6ii_gyro_active_mode != M6II_GYRO_MODE_RAM_400HZ)
+    {
+        free((void *)m6ii_gyro_samples);
+        m6ii_gyro_samples = NULL;
+    }
 
     text = malloc(M6II_GYRO_TEXT_SIZE);
-    read_buffer = fio_malloc(8192);
-    if (!text || !read_buffer)
+    if (m6ii_gyro_active_mode != M6II_GYRO_MODE_RAM_400HZ)
+        read_buffer = fio_malloc(8192);
+    if (!text ||
+        (m6ii_gyro_active_mode != M6II_GYRO_MODE_RAM_400HZ && !read_buffer))
         goto cleanup;
 
     out = FIO_CreateFile(gcsv_filename);
@@ -4011,7 +4056,20 @@ static int m6ii_gyro_save(const char *movie_filename)
         .read_buffer = read_buffer,
     };
 
-    if (m6ii_gyro_location_count && !m6ii_gyro_locations_lost)
+    if (m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ)
+    {
+        for (uint32_t i = 0; i < sample_count; i++)
+        {
+            struct m6ii_gyro_sample sample;
+            sample.tick = m6ii_gyro_samples[i].tick;
+            sample.pitch = m6ii_gyro_samples[i].pitch;
+            sample.yaw = m6ii_gyro_samples[i].yaw;
+            sample.roll = m6ii_gyro_samples[i].roll;
+            if (!m6ii_gyro_export_sample(&sample, &export))
+                goto cleanup;
+        }
+    }
+    else if (m6ii_gyro_location_count && !m6ii_gyro_locations_lost)
     {
         FILE *in = NULL;
         int open_chunk = -1;
@@ -4096,8 +4154,6 @@ cleanup:
         get_mlv_gcsv_filename(movie_filename, gcsv_filename, sizeof(gcsv_filename)))
         FIO_RemoveFile(gcsv_filename);
 
-    if (m6ii_gyro_samples_dropped)
-        NotifyBox(3000, "Gyro log: samples dropped");
     free(text);
     if (read_buffer)
         fio_free(read_buffer);
@@ -4800,7 +4856,13 @@ cleanup:
 
         mlv_rec_call_cbr(MLV_REC_EVENT_STOPPED, NULL);
 
-        if (gyro_saved && m6ii_gyro_show_save_info)
+        if (m6ii_gyro_samples_dropped)
+        {
+            NotifyBox(3000,
+                m6ii_gyro_active_mode == M6II_GYRO_MODE_RAM_400HZ ?
+                "Gyro RAM full" : "Gyro log: samples dropped");
+        }
+        else if (gyro_saved && m6ii_gyro_show_save_info)
         {
             char filename[FIO_MAX_PATH_LENGTH];
             if (get_mlv_gcsv_filename(raw_movie_filename, filename, sizeof(filename)))
@@ -5587,6 +5649,14 @@ static struct menu_entry m6ii_rolling_shutter_menu[] =
                 .choices = CHOICES("OFF", "ON"),
                 .help = "Show the GCSV saved message for one second.",
             },
+            {
+                .name = "Logging Mode",
+                .priv = &m6ii_gyro_log_mode,
+                .max = 2,
+                .choices = CHOICES("Unlimited 1kHz", "RAM 400Hz", "Unlimited 400Hz"),
+                .help = "Choose unlimited logging or zero-buffer RAM logging.",
+                .help2 = "Takes effect when the next recording starts.",
+            },
             MENU_EOL,
         },
     },
@@ -5795,6 +5865,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(rec_timer_rate)
     MODULE_CONFIG(m6ii_gyro_log_enabled)
     MODULE_CONFIG(m6ii_gyro_show_save_info)
+    MODULE_CONFIG(m6ii_gyro_log_mode)
     MODULE_CONFIG(use_srm_memory)
     MODULE_CONFIG(small_hacks)
     MODULE_CONFIG(warm_up)
