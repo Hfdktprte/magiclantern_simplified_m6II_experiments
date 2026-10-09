@@ -325,9 +325,12 @@ static volatile int raw_recording_state = RAW_IDLE;
 struct m6ii_gyro_sample
 {
     uint32_t tick;
-    int32_t pitch;
-    int32_t yaw;
-    int32_t roll;
+    int16_t pitch;
+    int16_t yaw;
+    int16_t roll;
+    uint16_t accel_x;
+    uint16_t accel_y;
+    uint16_t accel_z;
 };
 
 struct m6ii_gyro_block_header
@@ -381,6 +384,9 @@ static void FAST m6ii_gyro_timer(int last_expiry, void *unused)
         sample->pitch = *(volatile int32_t *)0xD900132C;
         sample->yaw   = *(volatile int32_t *)0xD9001330;
         sample->roll  = *(volatile int32_t *)0xD9001334;
+        sample->accel_x = *(volatile uint16_t *)0xD9001390;
+        sample->accel_y = *(volatile uint16_t *)0xD9001392;
+        sample->accel_z = *(volatile uint16_t *)0xD9001394;
         m6ii_gyro_write_index = index + 1;
     }
     else
@@ -3896,6 +3902,9 @@ static void m6ii_gyro_pack(int finish)
             destination[i].pitch = source->pitch;
             destination[i].yaw = source->yaw;
             destination[i].roll = source->roll;
+            destination[i].accel_x = source->accel_x;
+            destination[i].accel_y = source->accel_y;
+            destination[i].accel_z = source->accel_z;
         }
 
         m6ii_gyro_read_index += count;
@@ -3939,10 +3948,13 @@ static int m6ii_gyro_export_sample(
     int gx = -(sample->pitch - M6II_GYRO_BIAS_PITCH);
     int gy = sample->yaw - M6II_GYRO_BIAS_YAW;
     int gz = sample->roll - M6II_GYRO_BIAS_ROLL;
+    int ax = (sample->accel_x >> 4) - 2048;
+    int ay = (sample->accel_y >> 4) - 2048;
+    int az = (sample->accel_z >> 4) - 2048;
     char line[96];
     int length = snprintf(line, sizeof(line),
-        "%d,%d,%d,%d,0,0,0\n", (int)(export->elapsed_us / 1000),
-        gx, gy, gz);
+        "%d,%d,%d,%d,%d,%d,%d\n", (int)(export->elapsed_us / 1000),
+        gx, gy, gz, ax, ay, az);
     if (length <= 0 || length >= (int)sizeof(line))
         return 1;
 
@@ -4044,7 +4056,7 @@ static int m6ii_gyro_save(const char *movie_filename)
         "orientation,yxz\n"
         "tscale,0.001\n"
         "gscale,0.000174532925199433\n"
-        "ascale,1\n"
+        "ascale,0.0009765625\n"
         "t,gx,gy,gz,ax,ay,az\n";
     int header_size = strlen(header);
     if (FIO_WriteFile(out, header, header_size) != header_size)
@@ -4065,6 +4077,9 @@ static int m6ii_gyro_save(const char *movie_filename)
             sample.pitch = m6ii_gyro_samples[i].pitch;
             sample.yaw = m6ii_gyro_samples[i].yaw;
             sample.roll = m6ii_gyro_samples[i].roll;
+            sample.accel_x = m6ii_gyro_samples[i].accel_x;
+            sample.accel_y = m6ii_gyro_samples[i].accel_y;
+            sample.accel_z = m6ii_gyro_samples[i].accel_z;
             if (!m6ii_gyro_export_sample(&sample, &export))
                 goto cleanup;
         }
