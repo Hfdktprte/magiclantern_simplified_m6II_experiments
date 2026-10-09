@@ -246,6 +246,10 @@ static CONFIG_INT( "global.draw",   global_draw, 3 );
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
 static CONFIG_INT( "zebra.draw",    zebra_draw, 1 );
+#ifdef CONFIG_M6II
+/* The two Zebras menu switches share zebra_draw.  Style is independent. */
+static CONFIG_INT("zebra.raw.style", m6ii_zebra_style, 0); /* 0=solid, 1=see-through */
+#endif
 #ifdef FEATURE_ZEBRA_FAST
 static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   2 );// luma/rgb/lumafast
 #else
@@ -690,11 +694,15 @@ hist_build()
 #ifdef FEATURE_RAW_ZEBRAS
 
 #ifdef CONFIG_M6II
-static CONFIG_INT("raw.zebra", raw_zebra_enable, 1); /* LiveView RAW zebras; recording is gated below */
+/* Keep the old raw.zebra config value readable for settings compatibility.
+ * M6 II RAW clipping is now enabled solely by zebra_draw. */
+static CONFIG_INT("raw.zebra", raw_zebra_enable, 1);
+static CONFIG_INT("raw.zebra.type", m6ii_raw_zebra_type, 0); /* 0=8x2, 1=4x2, 2=per-pixel */
+#define RAW_ZEBRA_ENABLE (zebra_draw != 0)
 #else
 static CONFIG_INT("raw.zebra", raw_zebra_enable, 2); /* 1 = always, 2 = photo only */
-#endif
 #define RAW_ZEBRA_ENABLE (raw_zebra_enable == 1 || (raw_zebra_enable == 2 && !lv))
+#endif
 
 #ifdef CONFIG_M6II
 static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
@@ -729,59 +737,46 @@ static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
     return value & ((1u << bpp) - 1);
 }
 
-static inline int m6ii_raw_zebra_block_max(int x, int y)
+/* Each 8x2 or 4x2 cell samples a 2x2 Bayer block.  Per-Pixel samples
+ * one RAW pixel for each displayed pixel; clipping is thresholded directly.
+ * Keep the geometry transform common to all modes. */
+static inline int m6ii_raw_zebra_block_clipped(int x, int y, int white)
 {
     x &= ~1;
     y &= ~1;
-
-    if (x + 1 >= raw_info.width || y + 1 >= raw_info.height)
+    if (x < 0 || y < 0 || x + 1 >= raw_info.width || y + 1 >= raw_info.height)
         return 0;
 
-    int p0 = m6ii_raw_zebra_get_pixel(x,     y);
-    int p1 = m6ii_raw_zebra_get_pixel(x + 1, y);
-    int p2 = m6ii_raw_zebra_get_pixel(x,     y + 1);
-    int p3 = m6ii_raw_zebra_get_pixel(x + 1, y + 1);
-
-    return MAX(MAX(p0, p1), MAX(p2, p3));
-}
-
-static inline int m6ii_raw_zebra_block_min(int x, int y)
-{
-    x &= ~1;
-    y &= ~1;
-
-    if (x + 1 >= raw_info.width || y + 1 >= raw_info.height)
-        return 0;
-
-    int p0 = m6ii_raw_zebra_get_pixel(x,     y);
-    int p1 = m6ii_raw_zebra_get_pixel(x + 1, y);
-    int p2 = m6ii_raw_zebra_get_pixel(x,     y + 1);
-    int p3 = m6ii_raw_zebra_get_pixel(x + 1, y + 1);
-
-    return MIN(MIN(p0, p1), MIN(p2, p3));
+    return m6ii_raw_zebra_get_pixel(x, y) >= white ||
+           m6ii_raw_zebra_get_pixel(x + 1, y) >= white ||
+           m6ii_raw_zebra_get_pixel(x, y + 1) >= white ||
+           m6ii_raw_zebra_get_pixel(x + 1, y + 1) >= white;
 }
 
 static inline void m6ii_raw_zebra_write4(
-    uint8_t *bvram,
-    uint8_t *mirror,
-    int x,
-    int y,
-    uint32_t color)
+    uint8_t *bvram, uint8_t *mirror, int x, int y, uint32_t color)
 {
     uint32_t *bp = (uint32_t *)(bvram + BM(x, y));
     uint32_t *mp = (uint32_t *)(mirror + BM(x, y));
+    if (*bp != 0 && *bp != *mp) return;
+    if (*mp & 0x80808080) return;
+    *bp = *mp = color;
+}
 
-    if (*bp != 0 && *bp != *mp)
-        return;
-    if (*mp & 0x80808080)
-        return;
-
+static inline void m6ii_raw_zebra_write1(
+    uint8_t *bvram, uint8_t *mirror, int x, int y, uint8_t color)
+{
+    uint8_t *bp = bvram + BM(x, y);
+    uint8_t *mp = mirror + BM(x, y);
+    if (*bp != 0 && *bp != *mp) return;
+    if (*mp & 0x80) return;
     *bp = *mp = color;
 }
 
 static void FAST draw_zebras_raw_lv_m6ii()
 {
-    if (RECORDING || mlv_lite_raw_recording_state() != 0 || !raw_update_params())
+    if (!zebra_draw || RECORDING ||
+        mlv_lite_raw_recording_state() != 0 || !raw_update_params())
         return;
 
     int bpp = raw_info.bits_per_pixel;
@@ -793,61 +788,58 @@ static void FAST draw_zebras_raw_lv_m6ii()
     if (!bvram || !mirror || !raw_info.buffer)
         return;
 
-    int level_shift = 14 - bpp;
-    int white = raw_info.white_level >> level_shift;
-    int black = raw_info.black_level >> level_shift;
-    int max_value = (1 << bpp) - 1;
-
-    white = COERCE(white, black + 1, max_value);
-
-    int under = 0;
-    if (zebra_raw_underexposure)
-    {
-        under = ev_to_raw(- (raw_info.dynamic_range - (zebra_raw_underexposure - 1) * 100) / 100.0);
-        under >>= level_shift;
-        under = COERCE(under, 0, white - 1);
-    }
-
+    int shift = 14 - bpp;
+    int black = raw_info.black_level >> shift;
+    int white = COERCE(raw_info.white_level >> shift, black + 1, (1 << bpp) - 1);
     int off = get_y_skip_offset_for_overlays();
 
-    for (int yb = os.y0 + off; yb < os.y_max - off - 1; yb += 2)
+    int mode = COERCE(m6ii_raw_zebra_type, 0, 2);
+    int step_x = mode == 0 ? 8 : mode == 1 ? 4 : 1;
+    int step_y = mode == 2 ? 1 : 2;
+    int x_end = os.x_max - (step_x - 1);
+    int y_end = os.y_max - off - (step_y - 1);
+
+    for (int yb = os.y0 + off; yb < y_end; yb += step_y)
     {
         int yr = BM2RAW_Y(yb);
+        if (yr < raw_info.active_area.y1 || yr >= raw_info.active_area.y2)
+            continue;
 
-        for (int xb = os.x0; xb < os.x_max - 7; xb += 8)
+        for (int xb = os.x0; xb < x_end; xb += step_x)
         {
             int xr = BM2RAW_X(xb);
-
-            uint32_t color0 = 0;
-            uint32_t color1 = 0;
-
-            if (xr >= raw_info.active_area.x1 &&
-                xr <  raw_info.active_area.x2 &&
-                yr >= raw_info.active_area.y1 &&
-                yr <  raw_info.active_area.y2)
+            int clipped = 0;
+            if (xr >= raw_info.active_area.x1 && xr < raw_info.active_area.x2)
             {
-                int hi = m6ii_raw_zebra_block_max(xr, yr);
-                int lo = under ? m6ii_raw_zebra_block_min(xr, yr) : white;
-
-                if (hi >= white)
-                {
-                    color0 = zebra_color_word_row(COLOR_RED, yb);
-                    color1 = zebra_color_word_row(COLOR_RED, yb + 1);
-                }
-                else if (under && lo <= under)
-                {
-                    color0 = zebra_color_word_row(COLOR_BLUE, yb);
-                    color1 = zebra_color_word_row(COLOR_BLUE, yb + 1);
-                }
+                if (mode == 2)
+                    clipped = m6ii_raw_zebra_get_pixel(xr, yr) >= white;
+                else
+                    clipped = m6ii_raw_zebra_block_clipped(xr, yr, white);
             }
 
-            m6ii_raw_zebra_write4(bvram, mirror, xb,     yb,     color0);
-            m6ii_raw_zebra_write4(bvram, mirror, xb + 4, yb,     color0);
-            m6ii_raw_zebra_write4(bvram, mirror, xb,     yb + 1, color1);
-            m6ii_raw_zebra_write4(bvram, mirror, xb + 4, yb + 1, color1);
+            if (mode == 2)
+            {
+                /* Match the 4-pixel diagonal see-through pattern at pixel resolution.
+                 * Taking the low byte of zebra_color_word_row would yield
+                 * horizontal stripes, not the intended pattern. */
+                uint8_t color = clipped &&
+                    (m6ii_zebra_style == 0 || (((xb - yb) & 3) < 2))
+                    ? COLOR_RED : 0;
+                m6ii_raw_zebra_write1(bvram, mirror, xb, yb, color);
+            }
+            else
+            {
+                uint32_t c0 = clipped ? zebra_color_word_row(COLOR_RED, yb) : 0;
+                uint32_t c1 = clipped ? zebra_color_word_row(COLOR_RED, yb + 1) : 0;
+                m6ii_raw_zebra_write4(bvram, mirror, xb, yb, c0);
+                if (step_x == 8)
+                    m6ii_raw_zebra_write4(bvram, mirror, xb + 4, yb, c0);
+                m6ii_raw_zebra_write4(bvram, mirror, xb, yb + 1, c1);
+                if (step_x == 8)
+                    m6ii_raw_zebra_write4(bvram, mirror, xb + 4, yb + 1, c1);
+            }
         }
     }
-
     ml_refresh_display_needed = 1;
 }
 #endif
@@ -1137,7 +1129,7 @@ int get_under_and_over_exposure(int thr_lo, int thr_hi, int* under, int* over)
 static int zebra_rgb_color(int underexposed, int clipR, int clipG, int clipB, int y)
 {
 #ifdef CONFIG_M6II
-    if (zebra_draw == 1)
+    if (m6ii_zebra_style == 0)
         return zebra_rgb_solid_color(underexposed, clipR, clipG, clipB);
 #endif
 
@@ -1338,7 +1330,7 @@ static inline int zebra_color_word_row(int c, int y)
     if (!c) return 0;
 
 #ifdef CONFIG_M6II
-    if (zebra_draw == 1)
+    if (m6ii_zebra_style == 0)
         return ZEBRA_COLOR_WORD_SOLID(c);
 #endif
 
@@ -1429,6 +1421,10 @@ static void draw_zebras( int Z )
             #endif
             return;
         }
+        #endif
+        #ifdef CONFIG_M6II
+        /* RAW clipping is the only M6 II zebra mode; never fall back to luma. */
+        return;
         #endif
         int zlh = zebra_level_hi * 255 / 100 - 1;
         int zll = zebra_level_lo * 255 / 100;
@@ -2183,7 +2179,7 @@ static MENU_UPDATE_FUNC(zebra_draw_display)
     unsigned z = MENU_CURRENT_VALUE;
 
 #ifdef CONFIG_M6II
-    MENU_SET_VALUE(z == 1 ? "Solid" : z == 2 ? "See Through" : "Off");
+    MENU_SET_VALUE(z ? "On" : "Off");
     return;
 #endif
     
@@ -2993,14 +2989,38 @@ struct menu_entry zebra_menus[] = {
         .priv       = &zebra_draw,
         .update     = zebra_draw_display,
         #ifdef CONFIG_M6II
-        .max = 2,
-        .choices = (const char *[]) {"Off", "Solid", "See Through"},
+        .max = 1,
+        .choices = (const char *[]) {"Off", "On"},
+        .help = "Enable RAW overexposure clipping zebras.",
         #else
         .max = 1,
-        #endif
         .help = "Zebra stripes: show overexposed or underexposed areas.",
+        #endif
         .depends_on = DEP_GLOBAL_DRAW | DEP_EXPSIM,
         .children =  (struct menu_entry[]) {
+            #ifdef CONFIG_M6II
+            {
+                .name = "Zebras",
+                .priv = &zebra_draw,
+                .max = 1,
+                .choices = (const char *[]) {"Off", "On"},
+                .help = "Enable RAW overexposure clipping zebras.",
+            },
+            {
+                .name = "Type",
+                .priv = &m6ii_zebra_style,
+                .max = 1,
+                .choices = (const char *[]) {"Solid", "See Through"},
+                .help = "Choose solid highlights or a see-through diagonal pattern.",
+            },
+            {
+                .name = "Render Type",
+                .priv = &m6ii_raw_zebra_type,
+                .max = 2,
+                .choices = (const char *[]) {"8x2", "4x2", "Per Pixel"},
+                .help = "RAW sampling resolution; Per Pixel is the most demanding.",
+            },
+            #else
             {
                 .name = "Color Space",
                 .priv = &zebra_colorspace, 
@@ -3058,6 +3078,7 @@ struct menu_entry zebra_menus[] = {
                 .help = "RAW zebra underexposure threshold",
                 .help2 = "(in EVs above the noise floor)"
             },
+            #endif
             #endif
             MENU_EOL
         },
@@ -4447,6 +4468,13 @@ livev_hipriority_task( void* unused )
         extern int ml_started;
         while (!ml_started)
             msleep(20);
+        /* Migrate the previous Zebras: See Through (value 2) preference
+         * to the new independent style setting, without disabling zebras. */
+        if (zebra_draw == 2)
+        {
+            zebra_draw = 1;
+            m6ii_zebra_style = 1;
+        }
     }
 #else
     msleep(1000);
@@ -4589,7 +4617,7 @@ livev_hipriority_task( void* unused )
             mlv_lite_raw_recording_state() == 0)
         {
             #if defined(FEATURE_RAW_ZEBRAS)
-            if (zebra_draw && raw_zebra_enable == 1)
+            if (zebra_draw)
                 raw_needed = 1;
             #endif
             #if defined(FEATURE_HISTOGRAM) && defined(FEATURE_RAW_HISTOGRAM)
