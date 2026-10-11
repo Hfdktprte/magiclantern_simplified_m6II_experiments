@@ -126,7 +126,7 @@ int _FIO_GetFileSize(const char * filename, uint32_t * size){
 /** M6 II SD bus information **/
 
 extern int SdSDGetUHSMode(int card, int *mode);
-CONFIG_INT("m6ii.sd_bus_info.liveview", m6ii_sd_bus_info_liveview, 0);
+CONFIG_INT("m6ii.sd_bus_info.topbar", m6ii_sd_bus_info_liveview, 1);
 
 static MENU_UPDATE_FUNC(m6ii_sd_bus_info_update)
 {

@@ -2936,6 +2936,12 @@ int handle_transparent_overlay(struct event * event)
 #endif
 
 static CONFIG_INT("electronic.level", electronic_level, 0);
+#ifdef CONFIG_M6II
+int electronic_level_is_number(void)
+{
+    return electronic_level && electronic_level_type;
+}
+#endif
 
 #ifdef CONFIG_M6II
 static struct menu_entry video_overlay_menus[] = {
@@ -2978,7 +2984,11 @@ struct menu_entry zebra_menus[] = {
         .select_Q   = toggle_disp_mode_menu,
         .update    = global_draw_display,
         .icon_type = IT_DICE_OFF,
+        #ifdef CONFIG_M6II
+        .choices = (const char *[]) {"OFF", "ON", "ON", "ON"},
+        #else
         .choices = (const char *[]) {"OFF", "LiveView", "QuickReview", "ON, all modes"},
+        #endif
         .help = "Enable/disable ML overlay graphics (zebra, cropmarks...)",
         //.essential = FOR_LIVEVIEW,
     },
@@ -3438,6 +3448,14 @@ struct menu_entry zebra_menus[] = {
                 .max = 1,
                 .choices = (const char *[]) {"Slim", "Thicker"},
             },
+            #ifdef CONFIG_M6II
+            {
+                .name = "Level type",
+                .priv = &electronic_level_type,
+                .max = 1,
+                .choices = (const char *[]) {"On screen Line", "Number"},
+            },
+            #endif
             MENU_EOL
         },
     },
@@ -4732,7 +4750,13 @@ livev_hipriority_task( void* unused )
 
         #ifdef CONFIG_ELECTRONIC_LEVEL
         if (electronic_level && k % 2)
+        {
+            #ifdef CONFIG_M6II
+            BMP_LOCK( if (lv) { show_electronic_level(); electronic_level_redraw_number(); } )
+            #else
             BMP_LOCK( if (lv) show_electronic_level(); )
+            #endif
+        }
         #endif
 
         #ifdef FEATURE_REC_NOTIFY

@@ -12,5 +12,10 @@ void disable_electronic_level();
 void show_electronic_level();
 extern int electronic_level_mode;
 extern int electronic_level_thickness;
+extern int electronic_level_type;
+int electronic_level_is_number(void);
+#ifdef CONFIG_M6II
+void electronic_level_redraw_number(void);
+#endif
 
 #endif

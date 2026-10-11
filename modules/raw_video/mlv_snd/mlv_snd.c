@@ -801,11 +801,17 @@ static void mlv_snd_trace_buf(char *caption, uint8_t *buffer, uint32_t length)
 }
 
 
+static MENU_UPDATE_FUNC(mlv_snd_status_update)
+{
+    MENU_SET_VALUE(mlv_snd_enabled ? "On" : "Off");
+}
+
 static struct menu_entry mlv_snd_menu[] =
 {
     {
         .name       = "Sound recording",
         .select     = menu_open_submenu,
+        .update     = mlv_snd_status_update,
         .priv       = &mlv_snd_enabled,
         .help       = "Sound recording options provided by mlv_snd.",
         .children   = (struct menu_entry[])

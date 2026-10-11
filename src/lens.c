@@ -41,6 +41,9 @@
 #include "picstyle.h"
 #include "focus.h"
 #include "lvinfo.h"
+#ifdef CONFIG_M6II
+#include "electronic_level.h"
+#endif
 #include "string.h"
 #include "powersave.h"
 
@@ -2955,7 +2958,21 @@ static LVINFO_UPDATE_FUNC(disp_preset_update)
     }
 }
 
-extern int SdSDGetUHSMode(int card, int *mode); extern int m6ii_sd_bus_info_liveview;
+#ifdef CONFIG_M6II
+extern int SdSDGetUHSMode(int card, int *mode);
+extern int m6ii_sd_bus_info_liveview;
+
+static LVINFO_UPDATE_FUNC(m6ii_sd_bus_update)
+{
+    LVINFO_BUFFER(8);
+    if (!is_movie_mode() || !m6ii_sd_bus_info_liveview) return;
+
+    int mode = -1;
+    if (SdSDGetUHSMode(0, &mode) != 0) mode = -1;
+    snprintf(buffer, sizeof(buffer), "%s",
+             mode == 2 ? "UHS II" : mode == 1 ? "UHS I" : "UHS ?");
+}
+#endif
 static LVINFO_UPDATE_FUNC(picq_update)
 {
     LVINFO_BUFFER(16);
@@ -3025,11 +3042,8 @@ static LVINFO_UPDATE_FUNC(picq_update)
         item->color_fg = raw_lv == 1 ? COLOR_GREEN1 : COLOR_GRAY(20);
     }
 #ifdef CONFIG_M6II
-    if (is_movie_mode() && m6ii_sd_bus_info_liveview) {
-        static int sd_mode = -1;
-        if (sd_mode != 1 && sd_mode != 2) SdSDGetUHSMode(0, &sd_mode);
-        if (sd_mode == 1 || sd_mode == 2) { snprintf(buffer, sizeof(buffer), sd_mode == 2 ? "UHS II" : "UHS I"); item->color_fg = COLOR_WHITE; }
-    }
+    if (is_movie_mode() && electronic_level_is_number())
+        buffer[0] = '\0';
 #endif
 }
 
@@ -3133,6 +3147,9 @@ static LVINFO_UPDATE_FUNC(free_space_update)
 static LVINFO_UPDATE_FUNC(mode_update)
 {
     LVINFO_BUFFER(8);
+#ifdef CONFIG_M6II
+    if (is_movie_mode() && electronic_level_is_number()) return;
+#endif
     snprintf(buffer, sizeof(buffer), get_shootmode_name_short(shooting_mode_custom));
 }
 
@@ -3464,6 +3481,15 @@ static struct lvinfo_item info_items[] = {
         .which_bar = LV_TOP_BAR_ONLY,
         .update = disp_preset_update,
     },
+#ifdef CONFIG_M6II
+    {
+        .name = "SD bus mode",
+        .which_bar = LV_TOP_BAR_ONLY,
+        .update = m6ii_sd_bus_update,
+        .preferred_position = -120,
+        .priority = 2,
+    },
+#endif
     {
         .name = "Pic Quality",
         .which_bar = LV_TOP_BAR_ONLY,
@@ -3479,7 +3505,14 @@ static struct lvinfo_item info_items[] = {
         .name = "Temperature",
         .which_bar = LV_TOP_BAR_ONLY,
         .update = temp_update,
+#ifdef CONFIG_M6II
+        .priority = 2,
+#else
         .priority = 1,
+#endif
+#ifdef CONFIG_M6II
+        .preferred_position = -100,
+#endif
     },
     {
         .name = "MVI number",
@@ -3490,11 +3523,19 @@ static struct lvinfo_item info_items[] = {
         .name = "FPS",
         .which_bar = LV_TOP_BAR_ONLY,
         .update = fps_update,
+#ifdef CONFIG_M6II
+        .priority = 2,
+        .preferred_position = -90,
+#endif
     },
     {
         .name = "Free space",
         .which_bar = LV_TOP_BAR_ONLY,
         .update = free_space_update,
+#ifdef CONFIG_M6II
+        .priority = 2,
+        .preferred_position = -80,
+#endif
     },
     /* Bottom bar */
     {

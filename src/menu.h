@@ -207,6 +207,7 @@ struct menu_entry
 
 #define EM_AUTO 0
 #define EM_SHOW_LIVEVIEW 1
+#define EM_STEP_ON_SET 2
 
 /* rounding modes */
 #define EM_ROUND_ISO_R10    0x10      /* ISO 3 R"10: 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100 ... */

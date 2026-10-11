@@ -12,6 +12,7 @@
 #include "edmac.h"
 #include "asm.h"
 #include "lvinfo.h"
+#include "electronic_level.h"
 
 #ifdef CONFIG_ELECTRONIC_LEVEL
 
@@ -37,6 +38,7 @@ static struct rolling_pitching level_data;
 
 CONFIG_INT("electronic.level.mode", electronic_level_mode, 2);
 CONFIG_INT("electronic.level.thickness", electronic_level_thickness, 0);
+CONFIG_INT("electronic.level.type", electronic_level_type, 0);
 
 static int electronic_level_status(void)
 {
@@ -127,16 +129,21 @@ static void draw_electronic_level(int angle, int prev_angle, int pitch, int prev
 {
     static int prev_mode = 2;
     static int prev_thickness = 0;
+    static int prev_type = 0;
     int mode = electronic_level_mode;
     int thickness = electronic_level_thickness;
+    int type = electronic_level_type;
 
     if (!force_redraw && angle == prev_angle && pitch == prev_pitch &&
-        mode == prev_mode && thickness == prev_thickness) return;
+        mode == prev_mode && thickness == prev_thickness && type == prev_type) return;
 
-    draw_level_lines(prev_angle, prev_pitch, 0, prev_mode, prev_thickness);
-    draw_level_lines(angle, pitch, 1, mode, thickness);
+    if (!prev_type)
+        draw_level_lines(prev_angle, prev_pitch, 0, prev_mode, prev_thickness);
+    if (!type)
+        draw_level_lines(angle, pitch, 1, mode, thickness);
     prev_mode = mode;
     prev_thickness = thickness;
+    prev_type = type;
 #ifdef FEATURE_VRAM_RGBA
     ml_refresh_display_needed = 1;
 #endif
@@ -183,5 +190,47 @@ void show_electronic_level()
     prev_pitch10 = pitch10;
 }
 
+#ifdef CONFIG_M6II
+static LVINFO_UPDATE_FUNC(electronic_level_update)
+{
+    LVINFO_BUFFER(12);
+    if (!is_movie_mode() || !electronic_level_is_number() ||
+        electronic_level_status() != 2) return;
+
+    int angle10 = electronic_level_roll() / 10;
+    if (angle10 > 1800) angle10 -= 3600;
+    if (angle10 < -1800) angle10 += 3600;
+    if (ABS(angle10) > 1800) return;
+
+    snprintf(buffer, sizeof(buffer), "%s%d.%d" SYM_DEGREE,
+             angle10 < 0 ? "-" : angle10 > 0 ? "+" : "=",
+             ABS(angle10) / 10, ABS(angle10) % 10);
+
+    item->color_fg = angle10 == 0 || ABS(angle10) == 900 ||
+                     ABS(angle10) == 1800 ? COLOR_GREEN1 : COLOR_WHITE;
+    item->width = bmp_string_width(item->fontspec, "+180.0" SYM_DEGREE);
+}
+
+static struct lvinfo_item electronic_level_info_item = {
+    .name = "Electronic level",
+    .which_bar = LV_BOTTOM_BAR_ONLY,
+    .update = electronic_level_update,
+    .preferred_position = -128,
+    .priority = 2,
+};
+
+void electronic_level_redraw_number(void)
+{
+    if (electronic_level_is_number())
+        lvinfo_redraw_item(&electronic_level_info_item);
+}
+
+static void electronic_level_init(void *unused)
+{
+    lvinfo_add_item(&electronic_level_info_item);
+}
+
+INIT_FUNC("electronic_level_info", electronic_level_init);
+#endif
 
 #endif

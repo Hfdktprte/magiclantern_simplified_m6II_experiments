@@ -710,7 +710,7 @@ static struct menu_entry picstyle_features_menu[] = {
         .update     = picstyle_display,
         .select     = picstyle_toggle,
         .help = "Change current picture style.",
-        .edit_mode = EM_SHOW_LIVEVIEW,
+        .edit_mode = EM_STEP_ON_SET,
         .icon_type = IT_DICE,
         .submenu_width = 700,
         .children =  (struct menu_entry[]) {
@@ -723,7 +723,7 @@ static struct menu_entry picstyle_features_menu[] = {
                 .update = picstyle_display_submenu,
                 .select = picstyle_toggle,
                 .help = "Change current picture style.",
-                .edit_mode = EM_SHOW_LIVEVIEW,
+                .edit_mode = EM_STEP_ON_SET,
                 .icon_type = IT_DICE,
             },
 #if NUM_PICSTYLE_SLIDERS == 6

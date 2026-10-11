@@ -105,6 +105,9 @@ or:
 
 void lvinfo_add_items(struct lvinfo_item * items, int count);
 void lvinfo_add_item(struct lvinfo_item * item);
+#ifdef CONFIG_M6II
+void lvinfo_redraw_item(struct lvinfo_item *item);
+#endif
 
 /* called from backend */
 void lvinfo_display(int top, int bottom);

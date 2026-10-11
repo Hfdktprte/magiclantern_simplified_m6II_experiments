@@ -603,6 +603,34 @@ void lvinfo_display(int top, int bottom)
     give_semaphore(lvinfo_sem);
 }
 
+#ifdef CONFIG_M6II
+void lvinfo_redraw_item(struct lvinfo_item *item)
+{
+    if (!lvinfo_sem) return;
+    take_semaphore(lvinfo_sem, 0);
+
+    for (int i = 0; i < bot_count; i++)
+    {
+        if (bot_items[i] != item || !is_active(item)) continue;
+
+        int x = item->x;
+        int y = item->y;
+        int width = item->width;
+        if (x - width / 2 < 0 || x + width / 2 > TOTAL_WIDTH) break;
+
+        lvinfo_update_items(&item, 1, 0);
+        if (item->width != width || !is_active(item)) break;
+
+        int font = FONT(item->fontspec, item->color_fg, item->color_bg);
+        bmp_fill(item->color_bg, x - width / 2, get_ml_bottombar_pos(), width, 32);
+        bmp_printf(font, x, y, "%s", item->value);
+        break;
+    }
+
+    give_semaphore(lvinfo_sem);
+}
+#endif
+
 static void lvinfo_init()
 {
     lvinfo_sem = create_named_semaphore("lvinfo_sem", SEM_CREATE_UNLOCKED);
