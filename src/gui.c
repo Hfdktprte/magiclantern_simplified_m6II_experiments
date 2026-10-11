@@ -66,6 +66,7 @@ struct semaphore * gui_sem;
 #ifdef CONFIG_M6II
 extern int movie_custom_updown_iso;
 extern int movie_custom_set_x10;
+extern int movie_custom_info_action;
 extern int is_round_iso(int iso);
 extern int GUI_GetLvDispSizeValue(void);
 extern void GUI_SetLvDispSizeValue(int zoom);
@@ -106,11 +107,73 @@ void m6ii_movie_iso_step(int sign)
     }
 }
 
+static void m6ii_info_button_action(void)
+{
+    int value;
+
+    switch (movie_custom_info_action)
+    {
+        case 1:
+            value = menu_get_value_from_script("RAW video", "Preview");
+            if (value >= 0 && value <= 3)
+                menu_set_value_from_script("RAW video", "Preview", value == 1 ? 2 : 1);
+            break;
+
+        case 2:
+            value = menu_get_value_from_script("Overlay", "RAW Histogram");
+            if (value != INT_MIN)
+            {
+                menu_set_value_from_script("Overlay", "RAW Histogram", !value);
+                clrscr();
+                redraw();
+            }
+            break;
+
+        case 3:
+            value = menu_get_value_from_script("Overlay", "Zebras");
+            if (value != INT_MIN)
+            {
+                menu_set_value_from_script("Overlay", "Zebras", !value);
+                clrscr();
+                redraw();
+            }
+            break;
+
+        case 4:
+        {
+            static int previous_picstyle = 0x81;
+            if (RECORDING) break;
+
+            int style = lens_info.raw_picstyle;
+            if (style == 0x86)
+                style = previous_picstyle;
+            else
+            {
+                if (style) previous_picstyle = style;
+                style = 0x86;
+            }
+            prop_request_change(PROP_PICTURE_STYLE, &style, sizeof(style));
+            break;
+        }
+    }
+}
+
 static int handle_m6ii_movie_buttons_direct(struct event *event)
 {
     /* M6 II movie shortcuts: UP raises ISO; SET toggles 1x/10x zoom. */
     if (!lv || gui_menu_shown())
         return 1;
+
+    if (movie_custom_info_action && is_movie_mode() && !IS_FAKE(event))
+    {
+        if (event->param == BGMT_INFO)
+        {
+            m6ii_info_button_action();
+            return 0;
+        }
+        if (event->param == BGMT_UNPRESS_INFO)
+            return 0;
+    }
 
     /*
      * Remove ML graphics before handing LiveView to Canon playback.

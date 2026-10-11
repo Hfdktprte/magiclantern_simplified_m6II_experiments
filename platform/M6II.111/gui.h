@@ -15,6 +15,7 @@
 
 #define BGMT_MENU                    0x0C // unpress 0xD
 #define BGMT_INFO                    0x0E // unpress 0xF
+#define BGMT_UNPRESS_INFO            0x0F
 
 #define BGMT_PLAY                    0x12
 #define BGMT_UNPRESS_PLAY            0x13

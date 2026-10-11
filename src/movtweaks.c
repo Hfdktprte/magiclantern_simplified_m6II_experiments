@@ -52,6 +52,7 @@ void update_lvae_for_autoiso_n_displaygain();
 #ifdef CONFIG_M6II
 CONFIG_INT("movie.custom.ud.iso", movie_custom_updown_iso, 0);
 CONFIG_INT("movie.custom.set.x10", movie_custom_set_x10, 0);
+CONFIG_INT("movie.custom.info", movie_custom_info_action, 0);
 #endif
 
 #ifdef FEATURE_FORCE_HDMI_VGA
@@ -1014,6 +1015,18 @@ static struct menu_entry m6ii_customize_buttons_menu[] = {
                 .choices = CHOICES("Off", "x10 zoom"),
                 .icon_type = IT_DICE_OFF,
                 .help = "Use SET to toggle LiveView between 1x and 10x zoom.",
+                .depends_on = DEP_MOVIE_MODE,
+            },
+            {
+                .name = "INFO Button",
+                .priv = &movie_custom_info_action,
+                .max = 4,
+                .choices = CHOICES("Off", "Framing", "Histogram", "Zebras", "Monochrome"),
+                .icon_type = IT_DICE_OFF,
+                .help = "Choose what INFO toggles in Movie LiveView.",
+                .help2 = "Framing: switch between Real-time and Framing RAW preview.\n"
+                         "Histogram/Zebras: toggle the overlay.\n"
+                         "Monochrome: switch to and from the Monochrome Picture Style.",
                 .depends_on = DEP_MOVIE_MODE,
             },
             MENU_EOL,
