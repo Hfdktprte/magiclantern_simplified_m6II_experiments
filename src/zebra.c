@@ -4690,7 +4690,13 @@ livev_hipriority_task( void* unused )
         {
 #ifdef CONFIG_ELECTRONIC_LEVEL
             if (recording_overlay_show_level() && k % 2)
+            {
+#ifdef CONFIG_M6II
+                BMP_LOCK( if (lv) { show_electronic_level(); electronic_level_redraw_number(); } )
+#else
                 BMP_LOCK( if (lv) show_electronic_level(); )
+#endif
+            }
 #endif
             msleep(100);
             continue;
