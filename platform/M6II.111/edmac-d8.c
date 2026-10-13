@@ -46,12 +46,12 @@ typedef void (*m6ii_power_fn)(const uint32_t *list);
 #define M6II_DELETE_LOCK       ((m6ii_lock_fn)(0xE057986Eu | 1u))
 
 static struct LockEntry *m6ii_mem2mem_lock = 0;
-static volatile int m6ii_copy_done = 0;
+static struct semaphore *m6ii_copy_sem = 0;
 
 static void m6ii_copy_done_cbr(void *ctx)
 {
     (void)ctx;
-    m6ii_copy_done = 1;
+    give_semaphore(m6ii_copy_sem);
 }
 
 void edmac_memcpy_res_lock(void)
@@ -91,6 +91,15 @@ void* edmac_copy_rectangle_cbr_start(void *dst, void *src,
     if (!src || !dst || w <= 0 || h <= 0)
         return 0;
 
+    if (!m6ii_copy_sem)
+        m6ii_copy_sem = create_named_semaphore("m6ii_copy", SEM_CREATE_LOCKED);
+    if (!m6ii_copy_sem)
+        return 0;
+
+    while (take_semaphore_now(m6ii_copy_sem) == 0)
+    {
+    }
+
     /* Complete the native transfer before reporting completion. */
     if (src != UNCACHEABLE(src))
         sync_caches();
@@ -125,24 +134,18 @@ void* edmac_copy_rectangle_cbr_start(void *dst, void *src,
         M6II_MEM2MEM_MODE
     };
 
-    m6ii_copy_done = 0;
     M6II_ESUB5_SETUP(channels);
     M6II_ESUB5_SET_CBR(m6ii_copy_done_cbr, 0);
     M6II_ESUB5_SET_ADDR(addresses);
     M6II_ESUB5_SET_SIZE(size_args);
     M6II_ESUB5_START();
 
-    uint32_t waited = 0;
-    while (!m6ii_copy_done && waited < M6II_MEM2MEM_WAIT_MS)
-    {
-        msleep(1);
-        waited++;
-    }
+    int wait_status = take_semaphore(m6ii_copy_sem, M6II_MEM2MEM_WAIT_MS);
 
     M6II_ESUB5_CLEANUP();
     M6II_ESUB5_RESET_CBR();
 
-    if (!m6ii_copy_done)
+    if (wait_status)
     {
         /* Do not report completion to mlv_lite on a failed native transfer. */
         return 0;
