@@ -3759,8 +3759,6 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
     if(chunk == 0)
     {
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rawi_hdr);
-        if (OUTPUT_M6II_CRX)
-            fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&crxf_hdr);
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rawc_hdr);
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&idnt_hdr);
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&expo_hdr);
@@ -3785,7 +3783,17 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
             free(block);
         }
     }
-    
+
+    /*
+     * CRXF is a private CRX format descriptor. Some MLV readers do not
+     * recognize it and resynchronize at the next NULL/VIDF/RTCI block.
+     * Write it after ALL standard and queued metadata, immediately before
+     * the padding NULL block, so the recovery scan cannot skip IDNT,
+     * EXPO, LENS, WBAL or other metadata.
+     */
+    if (chunk == 0 && OUTPUT_M6II_CRX)
+        fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&crxf_hdr);
+
     /* any of the above writes failed, exit */
     if(fail)
     {
