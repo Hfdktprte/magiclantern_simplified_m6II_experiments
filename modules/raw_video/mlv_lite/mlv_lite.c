@@ -567,7 +567,7 @@ static GUARDED_BY(RawRecTask)   char chunk_filename[CARD_COUNT][FIO_MAX_PATH_LEN
 static GUARDED_BY(RawRecTask)   int64_t written_total[CARD_COUNT] = {0};          /* how many bytes we have written in this movie */
 static GUARDED_BY(RawRecTask)   int64_t written_chunk[CARD_COUNT] = {0};          /* same for current chunk */
 static volatile uint64_t captured_video_bytes = 0;                                /* completed VIDF bytes, including frames still queued in RAM */
-static volatile uint32_t recording_rate_start_ms = 0;
+static volatile uint32_t recording_rate_start_ms = 0;    /* wall-clock start for Accurate HUD rate */
 #ifdef CONFIG_M6II
 /* Take EVF snapshots only; report event rates after capture has stopped. */
 static uint32_t m6ii_evf_start[16][16];
@@ -599,7 +599,6 @@ static void m6ii_evf_diag_report(void)
         }
 }
 #endif
-                             /* wall-clock start for Accurate HUD rate */
 static GUARDED_BY(RawRecTask)   int writing_time[CARD_COUNT] = {0};               /* time spent by raw_video_rec_task in FIO_WriteFile calls */
 static GUARDED_BY(RawRecTask)   int idle_time[CARD_COUNT] = {0};                  /* time spent by raw_video_rec_task doing something else */
 static volatile                 uint32_t edmac_active = 0;
