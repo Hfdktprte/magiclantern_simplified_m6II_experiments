@@ -567,7 +567,39 @@ static GUARDED_BY(RawRecTask)   char chunk_filename[CARD_COUNT][FIO_MAX_PATH_LEN
 static GUARDED_BY(RawRecTask)   int64_t written_total[CARD_COUNT] = {0};          /* how many bytes we have written in this movie */
 static GUARDED_BY(RawRecTask)   int64_t written_chunk[CARD_COUNT] = {0};          /* same for current chunk */
 static volatile uint64_t captured_video_bytes = 0;                                /* completed VIDF bytes, including frames still queued in RAM */
-static volatile uint32_t recording_rate_start_ms = 0;                             /* wall-clock start for Accurate HUD rate */
+static volatile uint32_t recording_rate_start_ms = 0;
+#ifdef CONFIG_M6II
+/* Take EVF snapshots only; report event rates after capture has stopped. */
+static uint32_t m6ii_evf_start[16][16];
+extern void m6ii_evf_diag_read(uint32_t out[16][16]);
+
+static void m6ii_evf_diag_report(void)
+{
+    if (!recording_rate_start_ms)
+        return;
+
+    uint32_t elapsed_ms = get_ms_clock() - recording_rate_start_ms;
+    if (!elapsed_ms)
+        return;
+
+    uint32_t end[16][16];
+    m6ii_evf_diag_read(end);
+
+    printf("M6II EVF: %lu ms, %d RAW frames\n",
+           (unsigned long)elapsed_ms, frame_count - 1);
+
+    for (int s = 0; s < 16; s++)
+        for (int i = 0; i < 16; i++)
+        {
+            uint32_t count = end[s][i] - m6ii_evf_start[s][i];
+            if ((uint64_t)count * 1000 >= (uint64_t)15 * elapsed_ms)
+                printf("EVF %d/%d: %lu events, %lu mHz\n", s, i,
+                       (unsigned long)count,
+                       (unsigned long)((uint64_t)count * 1000000 / elapsed_ms));
+        }
+}
+#endif
+                             /* wall-clock start for Accurate HUD rate */
 static GUARDED_BY(RawRecTask)   int writing_time[CARD_COUNT] = {0};               /* time spent by raw_video_rec_task in FIO_WriteFile calls */
 static GUARDED_BY(RawRecTask)   int idle_time[CARD_COUNT] = {0};                  /* time spent by raw_video_rec_task doing something else */
 static volatile                 uint32_t edmac_active = 0;
@@ -4498,6 +4530,10 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* this will enable the vsync CBR and the other task(s) */
         recording_rate_start_ms = get_ms_clock();
+#ifdef CONFIG_M6II
+        if (cam_m6ii)
+            m6ii_evf_diag_read(m6ii_evf_start);
+#endif
         raw_recording_state = pre_record ? RAW_PRE_RECORDING : RAW_RECORDING;
         m6ii_gyro_start(raw_movie_filename);
     }
@@ -4837,6 +4873,10 @@ abort_and_check_early_stop:
     
     /* done, this will stop the vsync CBR and the copying task */
     raw_recording_state = RAW_FINISHING;
+#ifdef CONFIG_M6II
+    if (card_index == 0 && cam_m6ii)
+        m6ii_evf_diag_report();
+#endif
     m6ii_gyro_stop();
     if (card_index == 0)
         m6ii_gyro_pack(1);
