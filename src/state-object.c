@@ -134,6 +134,21 @@ int get_display_is_on_550D() { return display_is_on_550D; }
 static int state_matrix[num_states][num_inputs];
 #endif
 
+#ifdef CONFIG_M6II
+/* Count EVF events without logging or blocking in the state-object hook. */
+static volatile uint32_t m6ii_evf_transition_count[16][16];
+
+void m6ii_evf_diag_read(uint32_t out[16][16])
+{
+    if (!out)
+        return;
+
+    for (int s = 0; s < 16; s++)
+        for (int i = 0; i < 16; i++)
+            out[s][i] = m6ii_evf_transition_count[s][i];
+}
+#endif
+
 static int (*StateTransition)(void*,int,int,int,int) = 0;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -141,6 +156,10 @@ static int (*StateTransition)(void*,int,int,int,int) = 0;
 static int FAST stateobj_lv_spy(struct state_object * self, int x, int input, int z, int t)
 {
     int old_state = self->current_state;
+#ifdef CONFIG_M6II
+    if (self == EVF_STATE && (unsigned)old_state < 16 && (unsigned)input < 16)
+        m6ii_evf_transition_count[old_state][input]++;
+#endif
 
 #ifdef FEATURE_SHOW_STATE_FPS
     if (self == DISPLAY_STATE) {
