@@ -201,7 +201,12 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     status = ROM_START_INNER(
         UNCACHEABLE(source + source_offset), actual_length,
         UNCACHEABLE(dst), width, 0, 0,
-        UNCACHEABLE(cmp1), CMP1_LENGTH,
+        /* ARG8 IS A POINTER, NOT A BYTE COUNT (ROM 0xE066671E).
+         * Canon's callers supply a second compressed-data pointer
+         * from the codec state. For the MLV contiguous sample, use the
+         * validated tile stream at the end of the embedded CMP1 header.
+         */
+        UNCACHEABLE(cmp1), UNCACHEABLE(source + source_offset),
         crx_done, &done, 0, m6ii_crx_rom_option);
     m6ii_crx_rom_return = status;
     if (status & 1u)
