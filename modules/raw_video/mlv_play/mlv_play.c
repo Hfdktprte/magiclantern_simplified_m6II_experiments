@@ -2981,6 +2981,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         buffer->bitDepth = 14;
         buffer->blackLevel = raw_info.black_level;
         buffer->whiteLevel = raw_info.white_level;
+        buffer->native_crx14 = 0; /* Standard .RAW retains its original packing. */
         
         if (mlv_play_exact_fps)
         {
@@ -3307,6 +3308,7 @@ static void mlv_play_enter_playback()
         {
             buffer->frameSize = 0;
             buffer->frameBuffer = NULL;
+            buffer->native_crx14 = 0;
             
             msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
         }
