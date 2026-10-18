@@ -1,6 +1,6 @@
 # define the module name - make sure name is max 8 characters
 MODULE_NAME = mlv_play
-MODULE_OBJS = $(BUILD_DIR)/mlv_play.o $(BUILD_DIR)/video.bmp.rsc
+MODULE_OBJS = $(BUILD_DIR)/mlv_play.o $(BUILD_DIR)/m6ii_crx_decode.o $(BUILD_DIR)/video.bmp.rsc
 TOP_DIR = ../../..
 
 # include modules environment
