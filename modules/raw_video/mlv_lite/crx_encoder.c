@@ -35,9 +35,44 @@ extern uint32_t algsmgr_free_enc_buffer(
 extern void edmac_memcpy_res_lock(void);
 extern void edmac_memcpy_res_unlock(void);
 
+#define ALGSMGR_POINTER 0x5BBCu
+#define ALGSMGR_MODE_COUNT 24u
+
+static volatile uint32_t *crx_manager;
+static uint32_t crx_mode_flags[ALGSMGR_MODE_COUNT];
+static uint32_t crx_mode_mask;
+
 static struct semaphore *crx_sem;
 static volatile void *crx_handle;
 static volatile uint32_t crx_handle_count;
+
+void crx_encoder_begin(void)
+{
+    uint32_t address = MEM(ALGSMGR_POINTER);
+    uint32_t i;
+
+    crx_manager = 0;
+    crx_mode_mask = 0;
+    if (address < 0x00010000u || address > 0x7ffffc00u || (address & 3u))
+        return;
+    crx_manager = (volatile uint32_t *)address;
+    for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+        crx_mode_flags[i] = crx_manager[0x138u / 4u + i];
+}
+
+static void crx_encoder_capture_mode(void)
+{
+    uint32_t i;
+    uint32_t mask = 0;
+
+    if (!crx_manager)
+        return;
+    for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+        if (!crx_mode_flags[i] && crx_manager[0x138u / 4u + i])
+            mask |= 1u << i;
+    if (mask && !(mask & (mask - 1u)))
+        crx_mode_mask = mask;
+}
 
 static int crx_stage_frame(
     void *source, uint32_t source_pitch,
@@ -298,6 +333,18 @@ static void crx_restore_engine_geometry(
     config[0x2cc / 4] = saved->offset_y;
 }
 
+void crx_encoder_end(void)
+{
+    uint32_t i;
+
+    if (crx_manager && crx_mode_mask)
+        for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+            if (crx_mode_mask & (1u << i))
+                crx_manager[0x138u / 4u + i] = 0;
+    crx_manager = 0;
+    crx_mode_mask = 0;
+}
+
 int crx_encode_frame(
     void *source, uint32_t source_width, uint32_t source_height,
     uint32_t source_pitch,
@@ -395,6 +442,7 @@ int crx_encode_frame(
 
         if (dimensions_match)
         {
+            crx_encoder_capture_mode();
             *compressed_size = total_size;
             return 0;
         }

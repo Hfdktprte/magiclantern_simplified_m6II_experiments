@@ -3228,6 +3228,9 @@ static void compress_task()
         {
             /* start recording */
 
+            if (OUTPUT_M6II_CRX)
+                crx_encoder_begin();
+
             if (OUTPUT_COMPRESSION == 0)
             {
                 /* get exclusive access to our edmac channels */
@@ -3243,6 +3246,9 @@ static void compress_task()
         if (msg == (uint32_t) INT_MIN)
         {
             /* stop_recording */
+
+            if (OUTPUT_M6II_CRX)
+                crx_encoder_end();
 
             if (OUTPUT_COMPRESSION == 0)
             {

@@ -20,6 +20,8 @@ typedef uint32_t (*crx_start_inner_fn)(
 
 #define ROM_START_INNER ((crx_start_inner_fn)0xE06666BBu)
 
+#define ALGSMGR_MODE_COUNT 24u
+
 /* ALGSMGR caches decoder width profiles independently of the input header. */
 #define CRX_ALGSMGR_PTR 0x5BBCu
 static volatile uint32_t *crx_decoder_manager(void)
@@ -55,6 +57,36 @@ static int crx_set_decode_width(struct crx_manager_widths *state,
         mgr[offsets[i] / 4u] = width;
     return 0;
 }
+static volatile uint32_t *crx_session_manager;
+static uint32_t crx_mode_flags[ALGSMGR_MODE_COUNT];
+static uint32_t crx_mode_mask;
+
+void m6ii_crx_decoder_begin(void)
+{
+    uint32_t i;
+
+    crx_session_manager = crx_decoder_manager();
+    crx_mode_mask = 0;
+    if (!crx_session_manager)
+        return;
+    for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+        crx_mode_flags[i] = crx_session_manager[0x138u / 4u + i];
+}
+
+static void crx_decoder_capture_mode(void)
+{
+    uint32_t i;
+    uint32_t mask = 0;
+
+    if (!crx_session_manager)
+        return;
+    for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+        if (!crx_mode_flags[i] &&
+            crx_session_manager[0x138u / 4u + i])
+            mask |= 1u << i;
+    if (mask && !(mask & (mask - 1u)))
+        crx_mode_mask = mask;
+}
 static void crx_restore_decode_width(const struct crx_manager_widths *state)
 {
     static const uint32_t offsets[4] = { 0x4Cu, 0x54u, 0x5Cu, 0x64u };
@@ -63,6 +95,18 @@ static void crx_restore_decode_width(const struct crx_manager_widths *state)
         return;
     for (i = 0; i < 4; i++)
         state->manager[offsets[i] / 4u] = state->saved[i];
+}
+
+void m6ii_crx_decoder_end(void)
+{
+    uint32_t i;
+
+    if (crx_session_manager && crx_mode_mask)
+        for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
+            if (crx_mode_mask & (1u << i))
+                crx_session_manager[0x138u / 4u + i] = 0;
+    crx_session_manager = 0;
+    crx_mode_mask = 0;
 }
 
 struct crx_completion {
@@ -241,5 +285,6 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
         return -6;
+    crx_decoder_capture_mode();
     return 0;
 }

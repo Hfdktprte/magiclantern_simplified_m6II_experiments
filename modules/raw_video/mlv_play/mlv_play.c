@@ -2240,6 +2240,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
     void *mlv_play_decomp_buf = NULL;
     struct memSuite *mlv_play_decomp_suite = NULL;
+    int crx_decoder_started = 0;
 
     /* read footer information and update global variables, will seek automatically */
     if(chunk_count < 1 || !mlv_play_is_mlv(chunk_files[0]))
@@ -2580,6 +2581,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
             if (is_crx)
             {
+                if (!crx_decoder_started)
+                {
+                    m6ii_crx_decoder_begin();
+                    crx_decoder_started = 1;
+                }
                 int crx_result = m6ii_crx_decompress_raw(
                     read_buffer, read_size,
                     buffer->frameBufferAligned, buffer->frameSize,
@@ -2714,6 +2720,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     {
         mlv_play_stop_fps_timer();
     }
+    if (crx_decoder_started)
+        m6ii_crx_decoder_end();
     free(block_xref);
     
     /* free decompression stuff if needed */

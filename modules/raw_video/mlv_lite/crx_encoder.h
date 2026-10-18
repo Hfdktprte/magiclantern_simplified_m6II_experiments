@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+void crx_encoder_begin(void);
+void crx_encoder_end(void);
+
 int crx_encode_frame(
     void *source, uint32_t source_width, uint32_t source_height,
     uint32_t source_pitch,
