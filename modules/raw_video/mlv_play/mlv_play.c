@@ -156,6 +156,9 @@ typedef struct
     uint16_t bitDepth;
     uint16_t blackLevel;
     uint16_t whiteLevel;
+    /* Only M6 II CRX: Canon's decoder outputs LSB-first packed 14-bit
+     * Bayer. All other formats keep the existing Magic Lantern packing. */
+    uint8_t native_crx14;
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -1679,6 +1682,22 @@ static void check_dup_frame(frame_buf_t *buffer)
 static uint16_t m6ii_mlv_play_get_pixel(const uint8_t *src, int pitch, int x, int y, int bpp)
 {
     const uint8_t *row = src + y * pitch;
+
+    /* -14 is an internal preview-only marker for native CRX 14-bit
+     * little-bit-endian packing. It is still a normal 14-bit Bayer
+     * sample; do not repack the entire 10.6 MB decoded frame first.
+     * Read only the 2/3 input bytes required by this preview pixel. */
+    if (bpp == -14)
+    {
+        uint32_t bit = (uint32_t)x * 14u;
+        uint32_t pos = bit >> 3;
+        uint32_t shift = bit & 7u;
+        uint32_t value = (uint32_t)row[pos] |
+                         ((uint32_t)row[pos + 1] << 8);
+        if (shift > 2u)
+            value |= (uint32_t)row[pos + 2] << 16;
+        return (value >> shift) & 0x3fffu;
+    }
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -1770,6 +1789,7 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
         return;
 
     int pitch = buffer->xRes * bpp / 8;
+    int pixel_bpp = buffer->native_crx14 ? -14 : bpp;
 
     static uint8_t gamma_rb[1024];
     static uint8_t gamma_g[1024];
@@ -1870,7 +1890,7 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
             {
                 int sample_x = xmap[x / 2];
 
-                uint32_t value = m6ii_mlv_play_get_pixel(src, pitch, sample_x, raw_y, bpp);
+                uint32_t value = m6ii_mlv_play_get_pixel(src, pitch, sample_x, raw_y, pixel_bpp);
                 if (bpp == 16)
                     value >>= 2;
 
@@ -1899,10 +1919,10 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
             {
                 int bx = xmap[x / 2];
 
-                uint32_t rv = m6ii_mlv_play_get_pixel(src, pitch, bx, by, bpp);
-                uint32_t gv1 = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by, bpp);
-                uint32_t gv2 = m6ii_mlv_play_get_pixel(src, pitch, bx, by + 1, bpp);
-                uint32_t bv = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by + 1, bpp);
+                uint32_t rv = m6ii_mlv_play_get_pixel(src, pitch, bx, by, pixel_bpp);
+                uint32_t gv1 = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by, pixel_bpp);
+                uint32_t gv2 = m6ii_mlv_play_get_pixel(src, pitch, bx, by + 1, pixel_bpp);
+                uint32_t bv = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by + 1, pixel_bpp);
 
                 if (bpp == 16)
                 {
@@ -2592,6 +2612,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
+            buffer->native_crx14 = is_crx ? 1 : 0;
 
             if (is_crx)
             {
