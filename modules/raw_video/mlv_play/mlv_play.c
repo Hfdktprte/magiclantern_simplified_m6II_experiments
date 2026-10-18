@@ -2581,7 +2581,20 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                      * marker (4) + declared tile size (4).  These distinguish
                      * CRX v1/v2, header-offset errors and truncated VIDF. */
                     const uint8_t *q = (const uint8_t *)read_buffer;
-                    if (read_size >= 8)
+                    if (crx_result == -31 && read_size >= 16)
+                        snprintf(crx_error_msg, sizeof(crx_error_msg),
+                            "CRX -31 CMP1 %lux%lu RAWI %ux%u",
+                            (unsigned long)(((uint32_t)q[8] << 24) |
+                            ((uint32_t)q[9] << 16) | ((uint32_t)q[10] << 8) | q[11]),
+                            (unsigned long)(((uint32_t)q[12] << 24) |
+                            ((uint32_t)q[13] << 16) | ((uint32_t)q[14] << 8) | q[15]),
+                            rawi_block.xRes, rawi_block.yRes);
+                    else if (crx_result <= -50 && read_size >= 60)
+                        snprintf(crx_error_msg, sizeof(crx_error_msg),
+                            "CRX %d tile %02X%02X%02X%02X %02X%02X%02X%02X",
+                            crx_result, q[52], q[53], q[54], q[55],
+                            q[56], q[57], q[58], q[59]);
+                    else if (read_size >= 8)
                         snprintf(crx_error_msg, sizeof(crx_error_msg),
                             "CRX %d %02X%02X%02X%02X %02X%02X%02X%02X",
                             crx_result, q[0], q[1], q[2], q[3],
