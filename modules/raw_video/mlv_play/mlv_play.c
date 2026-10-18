@@ -2515,12 +2515,18 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                         return;
                     }
                     
-                    mlv_play_decomp_suite = CreateMemorySuite(mlv_play_decomp_buf, mem_size, 0);
-                    if(!mlv_play_decomp_suite)
+                    /* Only LJ92 requires an input memSuite. CRX reads the
+                     * DMA-compatible buffer directly. */
+                    if (!is_crx)
                     {
-                        bmp_printf(FONT_MED, 20, 100, "(failed inSuite)");
-                        msleep(10000);
-                        return;
+                        mlv_play_decomp_suite = CreateMemorySuite(
+                            mlv_play_decomp_buf, mem_size, 0);
+                        if (!mlv_play_decomp_suite)
+                        {
+                            bmp_printf(FONT_MED, 20, 100, "(failed inSuite)");
+                            msleep(10000);
+                            return;
+                        }
                     }
                 }
                 
@@ -2558,14 +2564,28 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
             if (is_crx)
             {
+                /* Show the decoder boundary on the first frame. Unlike a
+                 * plain bmp_printf, this reaches the M6 II compositor. */
+                if (!m6ii_mlv_play_has_frame)
+                    mlv_play_show_dlg(0, "CRX: entering decoder");
+
                 int crx_result = m6ii_crx_decompress_raw(
                     read_buffer, read_size,
                     buffer->frameBufferAligned, buffer->frameSize,
                     rawi_block.xRes, rawi_block.yRes);
+
                 if (crx_result)
                 {
+                    char crx_error_msg[64];
+                    snprintf(crx_error_msg, sizeof(crx_error_msg),
+                             "CRX: decoder error %d", crx_result);
                     msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
-                    bmp_printf(FONT_MED, 20, 300, "CRX decode error %d", crx_result);
+                    mlv_play_show_dlg(0, crx_error_msg);
+                    trace_write(mlv_play_trace_ctx,
+                        "[CRX] decode failed %d: %ux%u size=%u first=%02x%02x",
+                        crx_result, rawi_block.xRes, rawi_block.yRes,
+                        read_size, ((uint8_t *)read_buffer)[0],
+                        ((uint8_t *)read_buffer)[1]);
                     break;
                 }
             }
