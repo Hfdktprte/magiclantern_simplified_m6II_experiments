@@ -9,11 +9,13 @@
 #include <dryos.h>
 #include <mem.h>
 #include <mem_defs.h>
+#include <fio-ml.h>
 #include <string.h>
 #include "m6ii_crx_decode.h"
 
 #define CRX_HEADER_LENGTH 0x70u
 #define CMP1_LENGTH       0x34u
+#define CRX_DUMP_BYTES    (512u * 1024u)
 /* The M6 II encoder concatenates its main compression header
  * (52-byte CMP1 payload) before the CRX sample/ring fragments. */
 
@@ -90,6 +92,60 @@ struct crx_completion {
     volatile uint32_t called;
 };
 static struct semaphore *crx_sem;
+/* Diagnostic only: save a bounded sample of one completed frame to
+ * identify the ROM's actual Bayer pixel packing and line stride.
+ * This is outside the callback, after DMA has reported completion.
+ * Never dump on error; never write during hardware activity. */
+static int crx_dump_attempted;
+struct crx_dump_header
+{
+    char magic[8];
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpp;
+    uint32_t claimed_bytes;
+    uint32_t dump_bytes;
+    uint32_t compressed_bytes;
+    uint32_t option;
+};
+
+static void crx_dump_completed_frame(const void *data, uint32_t bytes,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t compressed_bytes)
+{
+    FILE *f;
+    struct crx_dump_header header;
+    uint32_t n;
+
+    if (crx_dump_attempted)
+        return;
+    crx_dump_attempted = 1;
+    if (!data || !bytes)
+        return;
+    n = MIN(bytes, CRX_DUMP_BYTES);
+
+    /* If the standard ML log directory is unavailable, try the root.
+     * Avoid creating directories or touching the recorded MLV. */
+    f = FIO_CreateFile("ML/LOGS/CRXDEC.BIN");
+    if (!f)
+        f = FIO_CreateFile("CRXDEC.BIN");
+    if (!f)
+        return;
+
+    memset(&header, 0, sizeof(header));
+    memcpy(header.magic, "CRXDUMP1", 8);
+    header.width = width;
+    header.height = height;
+    header.bpp = 14;
+    header.claimed_bytes = bytes;
+    header.dump_bytes = n;
+    header.compressed_bytes = compressed_bytes;
+    header.option = m6ii_crx_rom_option;
+    if (FIO_WriteFile(f, &header, sizeof(header)) == sizeof(header))
+        FIO_WriteFile(f, UNCACHEABLE(data), n);
+    FIO_CloseFile(f);
+}
+
 /* Read by mlv_play's existing OSD task while decode waits. */
 volatile uint32_t m6ii_crx_rom_stage;
 volatile uint32_t m6ii_crx_rom_return;
@@ -302,5 +358,8 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
         return -6;
+    /* The frame is valid and no longer in use by the asynchronous codec.
+     * Dump only the first 512 KiB of one frame for offline inspection. */
+    crx_dump_completed_frame(dst, decoded_length, width, height, actual_length);
     return 0;
 }
