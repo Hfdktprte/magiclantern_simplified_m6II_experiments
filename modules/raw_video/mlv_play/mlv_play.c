@@ -668,6 +668,8 @@ static void mlv_play_osd_pause(char *msg, uint32_t msg_len, uint32_t selected)
     if(selected)
     {
         mlv_play_paused = MOD(mlv_play_paused + 1, 2);
+        /* Discard stale deadline ticks when pausing or resuming. */
+        mlv_play_flush_queue(mlv_play_queue_fps);
     }
     
     if(msg)
@@ -2203,7 +2205,9 @@ static void mlv_play_fps_tick(int expiry_value, void *priv)
         return;
     }
 
-    //if (!mlv_play_paused)
+    /* Do not accumulate timer ticks during pause and fast-forward
+     * through the recording as soon as playback is resumed. */
+    if (!mlv_play_paused)
     {
         msg_queue_post(mlv_play_queue_fps, 0);
     }
@@ -2332,11 +2336,13 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             mlv_play_paused = 1;
         }
 
-        /* no not pause reader anymore, the renderer might still need a frame */
-        //while(mlv_play_paused && !mlv_play_should_stop())
-        //{
-        //    msleep(100);
-        //}
+        /* Once the clip loops to frame 1 and pauses, do not decode
+         * additional frames behind the held last image. Previously
+         * this generated jumbled counters and stale queue entries. */
+        while (mlv_play_paused && !mlv_play_should_stop())
+        {
+            msleep(20);
+        }
 
         /* there are various reasons why this read/play task should get stopped */
         if(mlv_play_should_stop())
