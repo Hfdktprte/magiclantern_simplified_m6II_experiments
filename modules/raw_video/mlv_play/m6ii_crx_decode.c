@@ -28,6 +28,58 @@ typedef uint32_t (*crx_start_inner_fn)(
 
 #define ROM_START_INNER ((crx_start_inner_fn)0xE06666BBu)
 
+/* ROM 0xE06661DC stores the 0x3E8-byte ALGSMGR instance at 0x5BBC.
+ * ROM 0xE025373A initially copies engine config[0x200] into manager
+ * offsets 0x4C, 0x54, 0x5C and 0x64.
+ * ROM 0xE02AEF4A checks +0x5C before all other width profiles,
+ * asserting at 0xE02AEF8A if none matches a new CRX crop width.
+ * Override the cached *decoder* widths only while the async request
+ * owns the hardware, restoring them when Canon calls us back. */
+#define CRX_ALGSMGR_PTR 0x5BBCu
+static volatile uint32_t *crx_decoder_manager(void)
+{
+    uint32_t addr = MEM(CRX_ALGSMGR_PTR);
+    if (addr < 0x40001000u || addr > 0x7ffffc00u || (addr & 3u))
+        return 0;
+    return (volatile uint32_t *)addr;
+}
+struct crx_manager_widths
+{
+    volatile uint32_t *manager;
+    uint32_t saved[4];
+};
+static int crx_set_decode_width(struct crx_manager_widths *state,
+                                uint32_t width, uint32_t decoded_length)
+{
+    static const uint32_t offsets[4] = { 0x4Cu, 0x54u, 0x5Cu, 0x64u };
+    uint32_t i;
+    volatile uint32_t *mgr = crx_decoder_manager();
+    if (!mgr || !mgr[0] || !mgr[0x5Cu / 4u])
+        return -33;
+
+    /* ROM 0xE02538BC caches a packed 14-bit engine buffer bound at
+     * +0x3E4; reject an image that would exceed this engine bound. */
+    if (mgr[0x3E4u / 4u] &&
+        decoded_length > mgr[0x3E4u / 4u])
+        return -34;
+
+    state->manager = mgr;
+    for (i = 0; i < 4; i++)
+        state->saved[i] = mgr[offsets[i] / 4u];
+    for (i = 0; i < 4; i++)
+        mgr[offsets[i] / 4u] = width;
+    return 0;
+}
+static void crx_restore_decode_width(const struct crx_manager_widths *state)
+{
+    static const uint32_t offsets[4] = { 0x4Cu, 0x54u, 0x5Cu, 0x64u };
+    uint32_t i;
+    if (!state->manager)
+        return;
+    for (i = 0; i < 4; i++)
+        state->manager[offsets[i] / 4u] = state->saved[i];
+}
+
 struct crx_completion {
     struct semaphore *sem;
     volatile void *destination;
@@ -143,6 +195,8 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     const uint8_t *cmp1_from_frame = 0;
     uint8_t *cmp1;
     struct crx_completion done;
+    struct crx_manager_widths geometry = { 0 };
+    int geo_result;
 
     if (!is_camera("M6II", "1.1.1") || !compressed || !dst ||
         !width || !height || width > 8192 || height > 8192 ||
@@ -197,6 +251,16 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     m6ii_crx_rom_return = 0xffffffffu;
     m6ii_crx_rom_wait_seconds = 0;
     m6ii_crx_rom_option = crx_dec_engine_option();
+
+    /* Apply geometry immediately before submitting the async job.
+     * Do not restore before the callback: AlgsMgrDec processes the
+     * width/profile comparison in a different task. */
+    geo_result = crx_set_decode_width(&geometry, width, decoded_length);
+    if (geo_result)
+    {
+        fio_free(cmp1);
+        return geo_result;
+    }
     m6ii_crx_rom_stage = 1;
     status = ROM_START_INNER(
         UNCACHEABLE(source + source_offset), actual_length,
@@ -212,6 +276,7 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     if (status & 1u)
     {
         m6ii_crx_rom_stage = 5;
+        crx_restore_decode_width(&geometry);
         fio_free(cmp1);
         return -5;
     }
@@ -229,6 +294,7 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
             m6ii_crx_rom_stage = 2;
     }
     m6ii_crx_rom_stage = 4;
+    crx_restore_decode_width(&geometry);
     fio_free(cmp1);
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
