@@ -62,22 +62,33 @@ static int crx_v1_single_tile(const uint8_t *p, uint32_t n,
                               uint32_t *actual_length)
 {
     uint32_t i, tile_size;
-    if (!p || n <= CRX_HEADER_LENGTH ||
-        p[0] != 0xff || p[1] != 1 || p[2] != 0 || p[3] != 8)
-        return 0;
+    /* Give each rejection a unique code so a real-camera sample
+     * identifies the failed check without speculative ROM calls. */
+    if (!p || n < 8u)
+        return -10;
+    if (p[0] != 0xff)
+        return -11;
+    if (p[1] == 0x11)
+        return -15; /* CRX v2 requires a separate header parser. */
+    if (p[1] != 1 || p[2] != 0 || p[3] != 8)
+        return -12;
+    if (n <= CRX_HEADER_LENGTH)
+        return -13;
     tile_size = be32(p + 4);
-    if (tile_size > n - CRX_HEADER_LENGTH ||
-        n - CRX_HEADER_LENGTH - tile_size > 515u)
-        return 0;
+    if (tile_size > n - CRX_HEADER_LENGTH)
+        return -14;
+    if (n - CRX_HEADER_LENGTH - tile_size > 515u)
+        return -16;
     for (i = 0; i < 4; ++i)
     {
         uint32_t a = 12u + 24u * i, b = a + 12u;
-        if (p[a] != 0xff || p[a+1] != 2 || p[a+2] != 0 || p[a+3] != 8 ||
-            p[b] != 0xff || p[b+1] != 3 || p[b+2] != 0 || p[b+3] != 8)
-            return 0;
+        if (p[a] != 0xff || p[a+1] != 2 || p[a+2] != 0 || p[a+3] != 8)
+            return -20 - (int)i;
+        if (p[b] != 0xff || p[b+1] != 3 || p[b+2] != 0 || p[b+3] != 8)
+            return -24 - (int)i;
     }
     *actual_length = CRX_HEADER_LENGTH + tile_size;
-    return 1;
+    return 0;
 }
 
 /* CMP1 payload after the 8-byte box prefix (Canon CR3 layout).
@@ -115,9 +126,14 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
         return -1;
 
     decoded_length = width * height * 14u / 8u;
-    if (decoded_length > dst_capacity ||
-        !crx_v1_single_tile(compressed, compressed_size, &actual_length))
-        return -2;
+    if (decoded_length > dst_capacity)
+        return -2; /* Destination genuinely too small. */
+    {
+        int validation = crx_v1_single_tile(
+            compressed, compressed_size, &actual_length);
+        if (validation)
+            return validation;
+    }
 
     if (!crx_sem)
         crx_sem = create_named_semaphore("crx_decode", SEM_CREATE_LOCKED);
