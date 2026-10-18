@@ -22,7 +22,7 @@ typedef uint32_t (*crx_start_inner_fn)(
     const void *source, uint32_t source_length,
     void *destination, uint32_t pitch_pixels,
     uint32_t crop_x, uint32_t crop_y,
-    const void *cmp1_header, uint32_t cmp1_length,
+    const void *cmp1_header, const void *secondary_input,
     crx_callback_fn callback, void *context,
     uint32_t option0, uint32_t option1);
 
