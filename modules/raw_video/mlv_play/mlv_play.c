@@ -1017,6 +1017,37 @@ static void mlv_play_osd_task(void *priv)
         
         uint32_t osd_redraw = mlv_play_osd_draw();
 
+        /* During a stalled first CRX frame, no renderer ever runs.
+         * Show the ROM call/callback boundary on the existing M6 II
+         * OSD task without changing any frame queue or rendering logic. */
+        if (is_camera("M6II", "1.1.1"))
+        {
+            static uint32_t last_crx_stage = 0;
+            static uint32_t last_crx_seconds = 0;
+            uint32_t stage = m6ii_crx_rom_stage;
+            uint32_t seconds = m6ii_crx_rom_wait_seconds;
+            if (stage != last_crx_stage || seconds != last_crx_seconds)
+            {
+                m6ii_mlv_play_clear_overlay_region(6, 65, 708, 35);
+                if (stage == 1 || stage == 2)
+                {
+                    bmp_fill(COLOR_BLACK, 6, 65, 708, 35);
+                    if (stage == 1)
+                        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK), 12, 73,
+                                   "CRX: inside ROM call (opt=%08X)",
+                                   (unsigned)m6ii_crx_rom_option);
+                    else
+                        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK), 12, 73,
+                                   "CRX: callback wait %us (rom=%X opt=%08X)",
+                                   seconds, (unsigned)m6ii_crx_rom_return,
+                                   (unsigned)m6ii_crx_rom_option);
+                }
+                rgba_buffer_present_overlay_region(6, 65, 708, 35);
+                last_crx_stage = stage;
+                last_crx_seconds = seconds;
+            }
+        }
+
         /*
          * On M6 II a fully shown OSD returns no animation redraw, but a
          * left/right/SET keypress may still have changed its contents.
