@@ -2577,8 +2577,18 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 if (crx_result)
                 {
                     char crx_error_msg[64];
-                    snprintf(crx_error_msg, sizeof(crx_error_msg),
-                             "CRX: decoder error %d", crx_result);
+                    /* Print the actual bitstream's first eight bytes:
+                     * marker (4) + declared tile size (4).  These distinguish
+                     * CRX v1/v2, header-offset errors and truncated VIDF. */
+                    const uint8_t *q = (const uint8_t *)read_buffer;
+                    if (read_size >= 8)
+                        snprintf(crx_error_msg, sizeof(crx_error_msg),
+                            "CRX %d %02X%02X%02X%02X %02X%02X%02X%02X",
+                            crx_result, q[0], q[1], q[2], q[3],
+                            q[4], q[5], q[6], q[7]);
+                    else
+                        snprintf(crx_error_msg, sizeof(crx_error_msg),
+                            "CRX %d: short VIDF (%d)", crx_result, read_size);
                     msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
                     mlv_play_show_dlg(0, crx_error_msg);
                     trace_write(mlv_play_trace_ctx,
