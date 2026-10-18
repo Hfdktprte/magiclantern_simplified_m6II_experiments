@@ -807,6 +807,9 @@ static void FAST draw_zebras_raw_lv_m6ii()
 
         for (int xb = os.x0; xb < x_end; xb += step_x)
         {
+            if (mirror[BM(xb, yb)] & 0x80)
+                continue;
+
             int xr = BM2RAW_X(xb);
             int clipped = 0;
             if (xr >= raw_info.active_area.x1 && xr < raw_info.active_area.x2)

@@ -1549,10 +1549,19 @@ raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_
     dbg_printf("active area: x=%d..%d, y=%d..%d\n", raw_info.active_area.x1, raw_info.active_area.x2, raw_info.active_area.y1, raw_info.active_area.y2);
 
     /* Canon does not render the entire active area - these numbers give pixel-perfect alignment on 5D3 */
+#ifdef CONFIG_M6II
+    int preview_skip_left = skip_left;
+    int preview_skip_top = skip_top;
+    int preview_width = raw_info.jpeg.width;
+    int preview_height = raw_info.jpeg.height;
+    int preview_obey_info_bars = 1;
+#else
     int preview_skip_left = skip_left + 14;
     int preview_skip_top = skip_top + 8;
     int preview_width = raw_info.jpeg.width - 28;
     int preview_height = raw_info.jpeg.height - 16;
+    int preview_obey_info_bars = 0;
+#endif
 
 #ifdef CONFIG_RAW_LIVEVIEW
     if (lv_dispsize > 1)
@@ -1599,7 +1608,8 @@ raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_
     }
 #endif
 
-    raw_set_preview_rect(preview_skip_left, preview_skip_top, preview_width, preview_height, 0);
+    raw_set_preview_rect(preview_skip_left, preview_skip_top, preview_width, preview_height,
+        preview_obey_info_bars);
 
     dbg_printf("lv2raw sx:%d sy:%d tx:%d ty:%d\n", lv2raw.sx, lv2raw.sy, lv2raw.tx, lv2raw.ty);
     dbg_printf("raw2lv test: (%d,%d) - (%d,%d)\n", RAW2LV_X(raw_info.active_area.x1), RAW2LV_Y(raw_info.active_area.y1), RAW2LV_X(raw_info.active_area.x2), RAW2LV_Y(raw_info.active_area.y2));
