@@ -167,62 +167,6 @@ static int crx_v1_single_tile(const uint8_t *p, uint32_t n,
     return 0;
 }
 
-/*
- * Native DIGIC CRX decoder output is a *little-bit-endian* stream of
- * 14-bit Bayer samples. Magic Lantern's existing raw Bayer preview
- * expects each sample *MSB-first* across 16-bit little-endian words.
- *
- * CRXDEC.BIN from the M6 II proved the mismatch: native LSB extraction
- * gives stable 2060..4700-valued Bayer pixels (average 2-pixel delta
- * 45); the existing ML reader interpreted the same bytes as nearly
- * random 0..16383 values (average delta 6260).
- *
- * Repack exactly 8 pixels (112 bits / 14 bytes) in place. All 14 source
- * bytes are consumed before any output is written, preserving DMA
- * buffer ownership and avoiding a second frame-sized allocation.
- *
- * Expected width is a multiple of 8; each row is 14-byte aligned.
- * Does not change pixel values or CFA arrangement.
- */
-static void crx_repack_14bit_for_mlv(void *dst, uint32_t bytes)
-{
-    uint8_t *out = (uint8_t *) UNCACHEABLE(dst);
-    uint32_t off;
-    for (off = 0; off < bytes; off += 14u)
-    {
-        uint8_t in[14];
-        uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
-        uint16_t *w;
-
-        memcpy(in, out + off, sizeof(in));
-
-        v0 =  in[0] | ((uint32_t)(in[1] & 0x3fu) << 8);
-        v1 = (in[1] >> 6) | ((uint32_t)in[2] << 2) |
-             ((uint32_t)(in[3] & 0x0fu) << 10);
-        v2 = (in[3] >> 4) | ((uint32_t)in[4] << 4) |
-             ((uint32_t)(in[5] & 0x03u) << 12);
-        v3 = (in[5] >> 2) | ((uint32_t)in[6] << 6);
-
-        v4 =  in[7] | ((uint32_t)(in[8] & 0x3fu) << 8);
-        v5 = (in[8] >> 6) | ((uint32_t)in[9] << 2) |
-             ((uint32_t)(in[10] & 0x0fu) << 10);
-        v6 = (in[10] >> 4) | ((uint32_t)in[11] << 4) |
-             ((uint32_t)(in[12] & 0x03u) << 12);
-        v7 = (in[12] >> 2) | ((uint32_t)in[13] << 6);
-
-        /* The ML renderer's get_pixel() reads word 0 bits 15..2,
-         * then word 0 bits 1..0 and word 1 bits 15..4, etc. */
-        w = (uint16_t *)(out + off);
-        w[0] = (uint16_t)((v0 << 2)  | (v1 >> 12));
-        w[1] = (uint16_t)((v1 << 4)  | (v2 >> 10));
-        w[2] = (uint16_t)((v2 << 6)  | (v3 >> 8));
-        w[3] = (uint16_t)((v3 << 8)  | (v4 >> 6));
-        w[4] = (uint16_t)((v4 << 10) | (v5 >> 4));
-        w[5] = (uint16_t)((v5 << 12) | (v6 >> 2));
-        w[6] = (uint16_t)((v6 << 14) | v7);
-    }
-}
-
 /* CMP1 payload after the 8-byte box prefix (Canon CR3 layout).
  * ROM 0xE02AEEF2 reads width at +8, height at +12, bit depth at +24.
  */
@@ -358,9 +302,8 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
         return -6;
-    /* Canon's callback has finished the hardware write.  Convert
-     * its 14-bit LSB-first Bayer layout to the existing ML packed RAW
-     * layout before the buffer reaches mlv_play_render_frame(). */
-    crx_repack_14bit_for_mlv(dst, decoded_length);
+    /* Leave the decoded 14-bit LSB-first Bayer in place: on M6 II,
+     * the existing preview samples directly from this packed layout.
+     * A full-frame CPU repack here throttles decoding to ~1 fps. */
     return 0;
 }
