@@ -48,6 +48,7 @@
 #include "../../lv_rec/lv_rec.h"
 #include "../../raw_twk/raw_twk.h"
 #include "../../silent/lossless.h"
+#include "m6ii_crx_decode.h"
 #include "console.h"
 
 /* uncomment for live debug messages */
@@ -2474,11 +2475,30 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 break;
             }
             
-            int32_t read_size = MIN(frame_size, vidf_block.blockSize - (sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace));
+            /* CRX keeps the same separate compressed-input buffer as LJ92. */
+            int is_crx = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_CRX) != 0;
+            uint32_t vidf_overhead = sizeof(mlv_vidf_hdr_t);
+            if (vidf_block.frameSpace > vidf_block.blockSize ||
+                vidf_overhead > vidf_block.blockSize - vidf_block.frameSpace)
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                bmp_printf(FONT_MED, 20, 300, "Invalid VIDF size");
+                break;
+            }
+            uint32_t vidf_payload = vidf_block.blockSize -
+                                    vidf_overhead - vidf_block.frameSpace;
+            uint32_t read_limit = frame_size + (is_crx ? 515u : 0u);
+            if (vidf_payload > read_limit)
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                bmp_printf(FONT_MED, 20, 300, "VIDF payload too large");
+                break;
+            }
+            int32_t read_size = is_crx ? vidf_payload : MIN(frame_size, vidf_payload);
             void *read_buffer = buffer->frameBufferAligned;
             
             /* when we have LJ92 compressed video, read into a different buffer, decompressor will store it in the other one */
-            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            if((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) || is_crx)
             {
                 /* none allocated yet? do so */
                 if(!mlv_play_decomp_buf)
@@ -2508,7 +2528,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             }
             
             /* safety check to make sure the format matches, but allow the saved block to be larger (some dummy data at the end of frame is allowed) */
-            if((uint32_t)read_size > buffer->frameSize)
+            if((uint32_t)read_size > buffer->frameSize + (is_crx ? 515u : 0u))
             {
                 bmp_printf(FONT_MED, 30, 400, "ERROR 0x%X 0x%X 0x%X 0x%X 0x%X", read_size, frame_size, buffer->frameSize, vidf_block.frameSpace, vidf_block.blockSize);
                 beep();
@@ -2535,7 +2555,20 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
 
-            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            if (is_crx)
+            {
+                int crx_result = m6ii_crx_decompress_raw(
+                    read_buffer, read_size,
+                    buffer->frameBufferAligned, buffer->frameSize,
+                    rawi_block.xRes, rawi_block.yRes);
+                if (crx_result)
+                {
+                    msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                    bmp_printf(FONT_MED, 20, 300, "CRX decode error %d", crx_result);
+                    break;
+                }
+            }
+            else if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
             {
                 int output_bpp = raw_twk_available() ? 16 : 14;
                 int r = lossless_decompress_raw(
@@ -2590,7 +2623,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "%02d.%02d.%04d %02d:%02d:%02d", rtci_block.tm_mday, rtci_block.tm_mon + 1, 1900 + rtci_block.tm_year, rtci_block.tm_hour, rtci_block.tm_min, rtci_block.tm_sec);
                 }
                 
-                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)?" LJ92":"");
+                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, is_crx ? " CRX" : ((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? " LJ92" : ""));
                 snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "%d/%d", vidf_block.frameNumber + 1, frame_count);
                 
                 
