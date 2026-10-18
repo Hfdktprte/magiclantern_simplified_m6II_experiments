@@ -1,0 +1,154 @@
+/*
+ * Canon M6 II 1.1.1 native CRX lossless decoder.
+ * ROM StartDecodeForInner: 0xE06666BA (Thumb 0xE06666BB).
+ * ROM original callers: 0xE0767776, 0xE0767BBC.
+ * ROM completion callback: 0xE025460E.
+ * VIDF -> CRX -> existing frameBufferAligned; no new playback mechanism.
+ */
+#include <module.h>
+#include <dryos.h>
+#include <mem.h>
+#include <string.h>
+#include "m6ii_crx_decode.h"
+
+#define CRX_HEADER_LENGTH 0x70u
+#define CMP1_LENGTH       0x34u
+
+typedef void (*crx_callback_fn)(void *, void *, uint32_t);
+typedef uint32_t (*crx_start_inner_fn)(
+    const void *source, uint32_t source_length,
+    void *destination, uint32_t pitch_pixels,
+    uint32_t crop_x, uint32_t crop_y,
+    const void *cmp1_header, uint32_t cmp1_length,
+    crx_callback_fn callback, void *context,
+    uint32_t option0, uint32_t option1);
+
+#define ROM_START_INNER ((crx_start_inner_fn)0xE06666BBu)
+
+struct crx_completion {
+    struct semaphore *sem;
+    volatile void *destination;
+    volatile uint32_t length;
+    volatile uint32_t called;
+};
+static struct semaphore *crx_sem;
+
+static void crx_done(void *context, void *destination, uint32_t length)
+{
+    struct crx_completion *done = context;
+    done->destination = destination;
+    done->length = length;
+    done->called = 1;
+    give_semaphore(done->sem);
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = v >> 24;
+    p[1] = v >> 16;
+    p[2] = v >> 8;
+    p[3] = v;
+}
+
+/* FF01 tile, four FF02 planes, one FF03 subband per plane.
+ * Ignore 4..515 padding bytes from recorder's shrink_slot() alignment.
+ */
+static int crx_v1_single_tile(const uint8_t *p, uint32_t n,
+                              uint32_t *actual_length)
+{
+    uint32_t i, tile_size;
+    if (!p || n <= CRX_HEADER_LENGTH ||
+        p[0] != 0xff || p[1] != 1 || p[2] != 0 || p[3] != 8)
+        return 0;
+    tile_size = be32(p + 4);
+    if (tile_size > n - CRX_HEADER_LENGTH ||
+        n - CRX_HEADER_LENGTH - tile_size > 515u)
+        return 0;
+    for (i = 0; i < 4; ++i)
+    {
+        uint32_t a = 12u + 24u * i, b = a + 12u;
+        if (p[a] != 0xff || p[a+1] != 2 || p[a+2] != 0 || p[a+3] != 8 ||
+            p[b] != 0xff || p[b+1] != 3 || p[b+2] != 0 || p[b+3] != 8)
+            return 0;
+    }
+    *actual_length = CRX_HEADER_LENGTH + tile_size;
+    return 1;
+}
+
+/* CMP1 payload after the 8-byte box prefix (Canon CR3 layout).
+ * ROM 0xE02AEEF2 reads width at +8, height at +12, bit depth at +24.
+ */
+static void crx_cmp1(uint8_t *p, uint32_t width, uint32_t height)
+{
+    uint32_t i;
+    memset(p, 0, CMP1_LENGTH);
+    p[0] = p[1] = 0xff;
+    p[3] = 0x30;
+    p[4] = 1;
+    put_be32(p+8, width);
+    put_be32(p+12, height);
+    put_be32(p+16, width);
+    put_be32(p+20, height);
+    p[24] = 14;
+    p[25] = 0x40; /* four Bayer planes, RGGB CFA layout */
+    put_be32(p+28, CRX_HEADER_LENGTH);
+    for (i = 0; i < 4; ++i)
+        p[36 + i*4] = p[37 + i*4] = 1;
+}
+
+int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
+                            void *dst, uint32_t dst_capacity,
+                            uint32_t width, uint32_t height)
+{
+    uint32_t actual_length, decoded_length, status;
+    uint8_t *cmp1;
+    struct crx_completion done;
+
+    if (!is_camera("M6II", "1.1.1") || !compressed || !dst ||
+        !width || !height || width > 8192 || height > 8192 ||
+        (width & 7u) || (height & 1u))
+        return -1;
+
+    decoded_length = width * height * 14u / 8u;
+    if (decoded_length > dst_capacity ||
+        !crx_v1_single_tile(compressed, compressed_size, &actual_length))
+        return -2;
+
+    if (!crx_sem)
+        crx_sem = create_named_semaphore("crx_decode", SEM_CREATE_LOCKED);
+    if (!crx_sem)
+        return -3;
+    cmp1 = fio_malloc(CMP1_LENGTH);
+    if (!cmp1)
+        return -4;
+    crx_cmp1(cmp1, width, height);
+
+    memset(&done, 0, sizeof(done));
+    done.sem = crx_sem;
+    status = ROM_START_INNER(
+        UNCACHEABLE(compressed), actual_length,
+        UNCACHEABLE(dst), width, 0, 0,
+        UNCACHEABLE(cmp1), CMP1_LENGTH,
+        crx_done, &done, 0, 0);
+    if (status & 1u)
+    {
+        fio_free(cmp1);
+        return -5;
+    }
+
+    /* The decoder owns input/header/output until callback. Without a
+     * verified cancel API, a timed-out return would cause use-after-free.
+     * Keep the identical blocking semaphore model of LJ92 playback.
+     */
+    take_semaphore(crx_sem, 0);
+    fio_free(cmp1);
+    if (!done.called || done.length != decoded_length ||
+        done.destination != UNCACHEABLE(dst))
+        return -6;
+    return 0;
+}
