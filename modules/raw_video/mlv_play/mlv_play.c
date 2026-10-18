@@ -48,6 +48,7 @@
 #include "../../lv_rec/lv_rec.h"
 #include "../../raw_twk/raw_twk.h"
 #include "../../silent/lossless.h"
+#include "m6ii_crx_decode.h"
 #include "console.h"
 
 /* uncomment for live debug messages */
@@ -155,6 +156,8 @@ typedef struct
     uint16_t bitDepth;
     uint16_t blackLevel;
     uint16_t whiteLevel;
+    /* M6 II CRX uses LSB-first packed 14-bit Bayer data. */
+    uint8_t native_crx14;
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -664,6 +667,7 @@ static void mlv_play_osd_pause(char *msg, uint32_t msg_len, uint32_t selected)
     if(selected)
     {
         mlv_play_paused = MOD(mlv_play_paused + 1, 2);
+        mlv_play_flush_queue(mlv_play_queue_fps);
     }
     
     if(msg)
@@ -1647,6 +1651,19 @@ static void check_dup_frame(frame_buf_t *buffer)
 static uint16_t m6ii_mlv_play_get_pixel(const uint8_t *src, int pitch, int x, int y, int bpp)
 {
     const uint8_t *row = src + y * pitch;
+
+    /* Native CRX: extract one little-bit-endian 14-bit sample. */
+    if (bpp == -14)
+    {
+        uint32_t bit = (uint32_t)x * 14u;
+        uint32_t pos = bit >> 3;
+        uint32_t shift = bit & 7u;
+        uint32_t value = (uint32_t)row[pos] |
+                         ((uint32_t)row[pos + 1] << 8);
+        if (shift > 2u)
+            value |= (uint32_t)row[pos + 2] << 16;
+        return (value >> shift) & 0x3fffu;
+    }
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -1738,6 +1755,7 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
         return;
 
     int pitch = buffer->xRes * bpp / 8;
+    int pixel_bpp = buffer->native_crx14 ? -14 : bpp;
 
     static uint8_t gamma_rb[1024];
     static uint8_t gamma_g[1024];
@@ -1838,7 +1856,7 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
             {
                 int sample_x = xmap[x / 2];
 
-                uint32_t value = m6ii_mlv_play_get_pixel(src, pitch, sample_x, raw_y, bpp);
+                uint32_t value = m6ii_mlv_play_get_pixel(src, pitch, sample_x, raw_y, pixel_bpp);
                 if (bpp == 16)
                     value >>= 2;
 
@@ -1867,10 +1885,10 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
             {
                 int bx = xmap[x / 2];
 
-                uint32_t rv = m6ii_mlv_play_get_pixel(src, pitch, bx, by, bpp);
-                uint32_t gv1 = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by, bpp);
-                uint32_t gv2 = m6ii_mlv_play_get_pixel(src, pitch, bx, by + 1, bpp);
-                uint32_t bv = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by + 1, bpp);
+                uint32_t rv = m6ii_mlv_play_get_pixel(src, pitch, bx, by, pixel_bpp);
+                uint32_t gv1 = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by, pixel_bpp);
+                uint32_t gv2 = m6ii_mlv_play_get_pixel(src, pitch, bx, by + 1, pixel_bpp);
+                uint32_t bv = m6ii_mlv_play_get_pixel(src, pitch, bx + 1, by + 1, pixel_bpp);
 
                 if (bpp == 16)
                 {
@@ -2151,7 +2169,7 @@ static void mlv_play_fps_tick(int expiry_value, void *priv)
         return;
     }
 
-    //if (!mlv_play_paused)
+    if (!mlv_play_paused)
     {
         msg_queue_post(mlv_play_queue_fps, 0);
     }
@@ -2280,11 +2298,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             mlv_play_paused = 1;
         }
 
-        /* no not pause reader anymore, the renderer might still need a frame */
-        //while(mlv_play_paused && !mlv_play_should_stop())
-        //{
-        //    msleep(100);
-        //}
+        /* Do not read ahead while paused. */
+        while (mlv_play_paused && !mlv_play_should_stop())
+        {
+            msleep(20);
+        }
 
         /* there are various reasons why this read/play task should get stopped */
         if(mlv_play_should_stop())
@@ -2474,16 +2492,35 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 break;
             }
             
-            int32_t read_size = MIN(frame_size, vidf_block.blockSize - (sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace));
+            int is_crx = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_CRX) != 0;
+            uint32_t vidf_overhead = sizeof(mlv_vidf_hdr_t);
+            if (vidf_block.frameSpace > vidf_block.blockSize ||
+                vidf_overhead > vidf_block.blockSize - vidf_block.frameSpace)
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                bmp_printf(FONT_MED, 20, 300, "Invalid VIDF size");
+                break;
+            }
+            uint32_t vidf_payload = vidf_block.blockSize -
+                                    vidf_overhead - vidf_block.frameSpace;
+            /* Uncompressed VIDF blocks may have trailing alignment bytes.
+             * Only CRX needs a strict compressed-payload size bound. */
+            if (is_crx && vidf_payload > frame_size + 515u)
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                mlv_play_show_dlg(0, "CRX payload too large");
+                break;
+            }
+            int32_t read_size = is_crx ? vidf_payload : MIN(frame_size, vidf_payload);
             void *read_buffer = buffer->frameBufferAligned;
             
             /* when we have LJ92 compressed video, read into a different buffer, decompressor will store it in the other one */
-            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            if((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) || is_crx)
             {
                 /* none allocated yet? do so */
                 if(!mlv_play_decomp_buf)
                 {
-                    int mem_size = (buffer->frameSize + 0x1000) & ~0xFFF;
+                    int mem_size = (buffer->frameSize + (is_crx ? 515u : 0u) + 0xFFFu) & ~0xFFFu;
                     
                     /* keep in mind the address must be aligned, alloc a few k more */
                     mlv_play_decomp_buf = fio_malloc(mem_size + 0x1000);
@@ -2494,12 +2531,17 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                         return;
                     }
                     
-                    mlv_play_decomp_suite = CreateMemorySuite(mlv_play_decomp_buf, mem_size, 0);
-                    if(!mlv_play_decomp_suite)
+                    /* Only LJ92 uses a memory suite. */
+                    if (!is_crx)
                     {
-                        bmp_printf(FONT_MED, 20, 100, "(failed inSuite)");
-                        msleep(10000);
-                        return;
+                        mlv_play_decomp_suite = CreateMemorySuite(
+                            mlv_play_decomp_buf, mem_size, 0);
+                        if (!mlv_play_decomp_suite)
+                        {
+                            bmp_printf(FONT_MED, 20, 100, "(failed inSuite)");
+                            msleep(10000);
+                            return;
+                        }
                     }
                 }
                 
@@ -2508,7 +2550,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             }
             
             /* safety check to make sure the format matches, but allow the saved block to be larger (some dummy data at the end of frame is allowed) */
-            if((uint32_t)read_size > buffer->frameSize)
+            if((uint32_t)read_size > buffer->frameSize + (is_crx ? 515u : 0u))
             {
                 bmp_printf(FONT_MED, 30, 400, "ERROR 0x%X 0x%X 0x%X 0x%X 0x%X", read_size, frame_size, buffer->frameSize, vidf_block.frameSpace, vidf_block.blockSize);
                 beep();
@@ -2534,8 +2576,26 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
+            buffer->native_crx14 = is_crx ? 1 : 0;
 
-            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            if (is_crx)
+            {
+                int crx_result = m6ii_crx_decompress_raw(
+                    read_buffer, read_size,
+                    buffer->frameBufferAligned, buffer->frameSize,
+                    rawi_block.xRes, rawi_block.yRes);
+
+                if (crx_result)
+                {
+                    char error_message[48];
+                    snprintf(error_message, sizeof(error_message),
+                             "CRX decode error %d", crx_result);
+                    msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                    mlv_play_show_dlg(0, error_message);
+                    break;
+                }
+            }
+            else if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
             {
                 int output_bpp = raw_twk_available() ? 16 : 14;
                 int r = lossless_decompress_raw(
@@ -2590,7 +2650,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "%02d.%02d.%04d %02d:%02d:%02d", rtci_block.tm_mday, rtci_block.tm_mon + 1, 1900 + rtci_block.tm_year, rtci_block.tm_hour, rtci_block.tm_min, rtci_block.tm_sec);
                 }
                 
-                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)?" LJ92":"");
+                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, is_crx ? " CRX" : ((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? " LJ92" : ""));
                 snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "%d/%d", vidf_block.frameNumber + 1, frame_count);
                 
                 
@@ -2846,6 +2906,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         buffer->bitDepth = 14;
         buffer->blackLevel = raw_info.black_level;
         buffer->whiteLevel = raw_info.white_level;
+        buffer->native_crx14 = 0;
         
         if (mlv_play_exact_fps)
         {
@@ -3172,6 +3233,7 @@ static void mlv_play_enter_playback()
         {
             buffer->frameSize = 0;
             buffer->frameBuffer = NULL;
+            buffer->native_crx14 = 0;
             
             msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
         }

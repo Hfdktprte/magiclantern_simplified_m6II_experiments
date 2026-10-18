@@ -578,6 +578,12 @@ static struct msg_queue * compress_mq = 0;
 
 static GUARDED_BY(RawRecTask)   mlv_file_hdr_t file_hdr[CARD_COUNT];
 static GUARDED_BY(RawRecTask)   mlv_rawi_hdr_t rawi_hdr;
+
+/* Immutable CRX recording geometry, shared by RAWI and the encoder. */
+static struct {
+    uint32_t source_width, source_height, source_pitch;
+    uint32_t crop_x, crop_y, width, height;
+} crx_record_geometry;
 static GUARDED_BY(RawRecTask)   mlv_rawc_hdr_t rawc_hdr;
 
 struct mlv_crxf_hdr
@@ -3282,10 +3288,14 @@ static void compress_task()
                 else
                 {
                     crx_error = crx_encode_frame(
-                        fullSizeBuffer, raw_info.width, raw_info.height,
-                        raw_info.pitch,
-                        (skip_x + 7) & ~7, skip_y & ~1,
-                        res_x, res_y,
+                        fullSizeBuffer,
+                        crx_record_geometry.source_width,
+                        crx_record_geometry.source_height,
+                        crx_record_geometry.source_pitch,
+                        crx_record_geometry.crop_x,
+                        crx_record_geometry.crop_y,
+                        crx_record_geometry.width,
+                        crx_record_geometry.height,
                         out_ptr, max_frame_size - VIDF_HDR_SIZE - 4,
                         &crx_size);
                 }
@@ -3679,6 +3689,18 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
     rawi_hdr.xRes = res_x;
     rawi_hdr.yRes = res_y;
     rawi_hdr.raw_info = *raw_info;
+
+    memset(&crx_record_geometry, 0, sizeof(crx_record_geometry));
+    if (OUTPUT_M6II_CRX)
+    {
+        crx_record_geometry.source_width = raw_info->width;
+        crx_record_geometry.source_height = raw_info->height;
+        crx_record_geometry.source_pitch = raw_info->pitch;
+        crx_record_geometry.crop_x = (skip_x + 7) & ~7;
+        crx_record_geometry.crop_y = skip_y & ~1;
+        crx_record_geometry.width = rawi_hdr.xRes;
+        crx_record_geometry.height = rawi_hdr.yRes;
+    }
 
     if (OUTPUT_M6II_CRX)
     {

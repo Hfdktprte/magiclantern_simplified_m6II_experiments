@@ -7,6 +7,7 @@ on:
       - fix/m6ii-live-exposure-metadata
       - LLM-Experiments-Only
       - Experiments
+      - m6ii-crx-playback-rom-v1
   workflow_dispatch:
 
 jobs:

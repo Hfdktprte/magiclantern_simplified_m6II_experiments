@@ -343,34 +343,63 @@ int crx_encode_frame(
     descriptor.unused[4] = 0xe0964910u;
     descriptor.unused[5] = 0xffffffffu;
 
-    if (!crx_set_engine_geometry(width, height, &geometry)) return -20;
-
-    crx_handle = 0;
-    crx_handle_count = 0;
-    status = algsmgr_start_encode(&descriptor, 1, crx_complete, 0);
-    if (status & 1u)
+    /*
+     * Canon can retain the previous compression geometry across RAW mode
+     * changes. Never write a frame whose CMP1 disagrees with the RAWI
+     * dimensions requested here. Retry once after the first completed
+     * encode so that a stale codec profile can settle.
+     */
+    for (int attempt = 0; attempt < 2; attempt++)
     {
+        memset(&geometry, 0, sizeof(geometry));
+        if (!crx_set_engine_geometry(width, height, &geometry)) return -20;
+
+        crx_handle = 0;
+        crx_handle_count = 0;
+        status = algsmgr_start_encode(&descriptor, 1, crx_complete, 0);
+        if (status & 1u)
+        {
+            crx_restore_engine_geometry(&geometry);
+            return -3;
+        }
+        if (take_semaphore(crx_sem, 1000) != 0)
+        {
+            crx_restore_engine_geometry(&geometry);
+            return -4;
+        }
         crx_restore_engine_geometry(&geometry);
-        return -3;
-    }
-    if (take_semaphore(crx_sem, 1000) != 0)
-    {
-        crx_restore_engine_geometry(&geometry);
-        return -4;
-    }
-    crx_restore_engine_geometry(&geometry);
-    if (crx_handle_count != 1 || !crx_handle) return -5;
+        if (crx_handle_count != 1 || !crx_handle) return -5;
 
-    void *handle = (void *) crx_handle;
-    if (!crx_copy_result(
-            handle, destination, destination_size,
-            &total_size, &copy_status))
-    {
-        algsmgr_free_enc_buffer(handle, 0, 0);
-        return -6 - copy_status;
-    }
-    if (algsmgr_free_enc_buffer(handle, 0, 0) & 1u) return -16;
+        void *handle = (void *) crx_handle;
+        if (!crx_copy_result(
+                handle, destination, destination_size,
+                &total_size, &copy_status))
+        {
+            algsmgr_free_enc_buffer(handle, 0, 0);
+            return -6 - copy_status;
+        }
+        int dimensions_match = total_size >= 52u &&
+            ((uint8_t *)destination)[0] == 0xffu &&
+            ((uint8_t *)destination)[2] == 0x00u &&
+            ((uint8_t *)destination)[3] == 0x30u &&
+            ((uint8_t *)destination)[4] == 1u &&
+            (((uint32_t)((uint8_t *)destination)[8] << 24) |
+             ((uint32_t)((uint8_t *)destination)[9] << 16) |
+             ((uint32_t)((uint8_t *)destination)[10] << 8) |
+             ((uint8_t *)destination)[11]) == width &&
+            (((uint32_t)((uint8_t *)destination)[12] << 24) |
+             ((uint32_t)((uint8_t *)destination)[13] << 16) |
+             ((uint32_t)((uint8_t *)destination)[14] << 8) |
+             ((uint8_t *)destination)[15]) == height;
+        if (algsmgr_free_enc_buffer(handle, 0, 0) & 1u) return -16;
 
-    *compressed_size = total_size;
-    return 0;
+        if (dimensions_match)
+        {
+            *compressed_size = total_size;
+            return 0;
+        }
+    }
+
+    return -21; /* Encoder returned the wrong dimensions twice. */
+
 }
