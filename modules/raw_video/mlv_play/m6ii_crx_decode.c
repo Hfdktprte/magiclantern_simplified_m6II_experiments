@@ -8,6 +8,7 @@
 #include <module.h>
 #include <dryos.h>
 #include <mem.h>
+#include <mem_defs.h>
 #include <string.h>
 #include "m6ii_crx_decode.h"
 
@@ -34,6 +35,23 @@ struct crx_completion {
     volatile uint32_t called;
 };
 static struct semaphore *crx_sem;
+/* Read by mlv_play's existing OSD task while decode waits. */
+volatile uint32_t m6ii_crx_rom_stage;
+volatile uint32_t m6ii_crx_rom_return;
+volatile uint32_t m6ii_crx_rom_wait_seconds;
+volatile uint32_t m6ii_crx_rom_option;
+
+/* Matches the image-engine config used by the CRX recorder.
+ * Canon's two StartDecodeForInner call sites provide config[0x370]
+ * as argument 12; the initial experiment incorrectly passed 0. */
+static uint32_t crx_dec_engine_option(void)
+{
+    uint32_t address = MEM(0xE750u);
+    if (address < 0x40001000u || address > 0x7ffffc30u ||
+        (address & 3u))
+        return 0;
+    return ((volatile uint32_t *)address)[0x370u / 4u];
+}
 
 static void crx_done(void *context, void *destination, uint32_t length)
 {
@@ -41,6 +59,7 @@ static void crx_done(void *context, void *destination, uint32_t length)
     done->destination = destination;
     done->length = length;
     done->called = 1;
+    m6ii_crx_rom_stage = 3;
     give_semaphore(done->sem);
 }
 
@@ -175,22 +194,36 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
 
     memset(&done, 0, sizeof(done));
     done.sem = crx_sem;
+    m6ii_crx_rom_return = 0xffffffffu;
+    m6ii_crx_rom_wait_seconds = 0;
+    m6ii_crx_rom_option = crx_dec_engine_option();
+    m6ii_crx_rom_stage = 1;
     status = ROM_START_INNER(
         UNCACHEABLE(source + source_offset), actual_length,
         UNCACHEABLE(dst), width, 0, 0,
         UNCACHEABLE(cmp1), CMP1_LENGTH,
-        crx_done, &done, 0, 0);
+        crx_done, &done, 0, m6ii_crx_rom_option);
+    m6ii_crx_rom_return = status;
     if (status & 1u)
     {
+        m6ii_crx_rom_stage = 5;
         fio_free(cmp1);
         return -5;
     }
 
-    /* The decoder owns input/header/output until callback. Without a
-     * verified cancel API, a timed-out return would cause use-after-free.
-     * Keep the identical blocking semaphore model of LJ92 playback.
+    /* The decoder still owns all buffers until its callback.
+     * Poll the semaphore every second only to update visible diagnostics.
+     * DO NOT return from a timeout: that would free DMA memory still in use.
      */
-    take_semaphore(crx_sem, 0);
+    if (!done.called)
+        m6ii_crx_rom_stage = 2;
+    while (take_semaphore(crx_sem, 1000) != 0)
+    {
+        m6ii_crx_rom_wait_seconds++;
+        if (!done.called)
+            m6ii_crx_rom_stage = 2;
+    }
+    m6ii_crx_rom_stage = 4;
     fio_free(cmp1);
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
