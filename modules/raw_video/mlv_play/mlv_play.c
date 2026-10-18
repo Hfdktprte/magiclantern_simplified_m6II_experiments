@@ -2503,7 +2503,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 /* none allocated yet? do so */
                 if(!mlv_play_decomp_buf)
                 {
-                    int mem_size = (buffer->frameSize + 0x1000) & ~0xFFF;
+                    /* CRX VIDF may contain up to 515 alignment bytes beyond packed RAW. */
+                    int mem_size = (buffer->frameSize + (is_crx ? 515u : 0u) + 0xFFFu) & ~0xFFFu;
                     
                     /* keep in mind the address must be aligned, alloc a few k more */
                     mlv_play_decomp_buf = fio_malloc(mem_size + 0x1000);
