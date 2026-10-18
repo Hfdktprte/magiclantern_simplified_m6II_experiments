@@ -13,6 +13,8 @@
 
 #define CRX_HEADER_LENGTH 0x70u
 #define CMP1_LENGTH       0x34u
+/* The M6 II encoder concatenates its main compression header
+ * (52-byte CMP1 payload) before the CRX sample/ring fragments. */
 
 typedef void (*crx_callback_fn)(void *, void *, uint32_t);
 typedef uint32_t (*crx_start_inner_fn)(
@@ -117,6 +119,9 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
                             uint32_t width, uint32_t height)
 {
     uint32_t actual_length, decoded_length, status;
+    uint32_t source_length, source_offset = 0;
+    const uint8_t *source = (const uint8_t *) compressed;
+    const uint8_t *cmp1_from_frame = 0;
     uint8_t *cmp1;
     struct crx_completion done;
 
@@ -128,11 +133,32 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     decoded_length = width * height * 14u / 8u;
     if (decoded_length > dst_capacity)
         return -2; /* Destination genuinely too small. */
+
+    /* The recorded VIDF starts with FF00 0030 0100... on M6 II.
+     * This is the 0x34-byte Canon CMP1 image-header payload, not
+     * the FF01 tile. Use it as-is; the encoder knows the plane
+     * layout and tile geometry more accurately than a synthesized
+     * replacement. Keep the old pure-FF01 input path for clips
+     * that contain only the tile bitstream. */
+    if (compressed_size >= CMP1_LENGTH + CRX_HEADER_LENGTH + 1u &&
+        source[0] == 0xff && source[2] == 0 &&
+        source[3] == 0x30 && source[4] == 1)
+    {
+        if (be32(source + 8) != width ||
+            be32(source + 12) != height)
+            return -31; /* Embedded CMP1 dimensions disagree with RAWI. */
+        if (source[24] != 14u)
+            return -32; /* Unsupported embedded CMP1 precision. */
+        cmp1_from_frame = source;
+        source_offset = CMP1_LENGTH;
+    }
+
+    source_length = compressed_size - source_offset;
     {
         int validation = crx_v1_single_tile(
-            compressed, compressed_size, &actual_length);
+            source + source_offset, source_length, &actual_length);
         if (validation)
-            return validation;
+            return source_offset ? (validation - 40) : validation;
     }
 
     if (!crx_sem)
@@ -142,12 +168,15 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     cmp1 = fio_malloc(CMP1_LENGTH);
     if (!cmp1)
         return -4;
-    crx_cmp1(cmp1, width, height);
+    if (cmp1_from_frame)
+        memcpy(cmp1, cmp1_from_frame, CMP1_LENGTH);
+    else
+        crx_cmp1(cmp1, width, height);
 
     memset(&done, 0, sizeof(done));
     done.sem = crx_sem;
     status = ROM_START_INNER(
-        UNCACHEABLE(compressed), actual_length,
+        UNCACHEABLE(source + source_offset), actual_length,
         UNCACHEABLE(dst), width, 0, 0,
         UNCACHEABLE(cmp1), CMP1_LENGTH,
         crx_done, &done, 0, 0);
