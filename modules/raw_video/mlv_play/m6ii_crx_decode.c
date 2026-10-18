@@ -9,13 +9,11 @@
 #include <dryos.h>
 #include <mem.h>
 #include <mem_defs.h>
-#include <fio-ml.h>
 #include <string.h>
 #include "m6ii_crx_decode.h"
 
 #define CRX_HEADER_LENGTH 0x70u
 #define CMP1_LENGTH       0x34u
-#define CRX_DUMP_BYTES    (512u * 1024u)
 /* The M6 II encoder concatenates its main compression header
  * (52-byte CMP1 payload) before the CRX sample/ring fragments. */
 
@@ -92,60 +90,6 @@ struct crx_completion {
     volatile uint32_t called;
 };
 static struct semaphore *crx_sem;
-/* Diagnostic only: save a bounded sample of one completed frame to
- * identify the ROM's actual Bayer pixel packing and line stride.
- * This is outside the callback, after DMA has reported completion.
- * Never dump on error; never write during hardware activity. */
-static int crx_dump_attempted;
-struct crx_dump_header
-{
-    char magic[8];
-    uint32_t width;
-    uint32_t height;
-    uint32_t bpp;
-    uint32_t claimed_bytes;
-    uint32_t dump_bytes;
-    uint32_t compressed_bytes;
-    uint32_t option;
-};
-
-static void crx_dump_completed_frame(const void *data, uint32_t bytes,
-                                      uint32_t width, uint32_t height,
-                                      uint32_t compressed_bytes)
-{
-    FILE *f;
-    struct crx_dump_header header;
-    uint32_t n;
-
-    if (crx_dump_attempted)
-        return;
-    crx_dump_attempted = 1;
-    if (!data || !bytes)
-        return;
-    n = MIN(bytes, CRX_DUMP_BYTES);
-
-    /* If the standard ML log directory is unavailable, try the root.
-     * Avoid creating directories or touching the recorded MLV. */
-    f = FIO_CreateFile("ML/LOGS/CRXDEC.BIN");
-    if (!f)
-        f = FIO_CreateFile("CRXDEC.BIN");
-    if (!f)
-        return;
-
-    memset(&header, 0, sizeof(header));
-    memcpy(header.magic, "CRXDUMP1", 8);
-    header.width = width;
-    header.height = height;
-    header.bpp = 14;
-    header.claimed_bytes = bytes;
-    header.dump_bytes = n;
-    header.compressed_bytes = compressed_bytes;
-    header.option = m6ii_crx_rom_option;
-    if (FIO_WriteFile(f, &header, sizeof(header)) == sizeof(header))
-        FIO_WriteFile(f, UNCACHEABLE(data), n);
-    FIO_CloseFile(f);
-}
-
 /* Read by mlv_play's existing OSD task while decode waits. */
 volatile uint32_t m6ii_crx_rom_stage;
 volatile uint32_t m6ii_crx_rom_return;
@@ -221,6 +165,62 @@ static int crx_v1_single_tile(const uint8_t *p, uint32_t n,
     }
     *actual_length = CRX_HEADER_LENGTH + tile_size;
     return 0;
+}
+
+/*
+ * Native DIGIC CRX decoder output is a *little-bit-endian* stream of
+ * 14-bit Bayer samples. Magic Lantern's existing raw Bayer preview
+ * expects each sample *MSB-first* across 16-bit little-endian words.
+ *
+ * CRXDEC.BIN from the M6 II proved the mismatch: native LSB extraction
+ * gives stable 2060..4700-valued Bayer pixels (average 2-pixel delta
+ * 45); the existing ML reader interpreted the same bytes as nearly
+ * random 0..16383 values (average delta 6260).
+ *
+ * Repack exactly 8 pixels (112 bits / 14 bytes) in place. All 14 source
+ * bytes are consumed before any output is written, preserving DMA
+ * buffer ownership and avoiding a second frame-sized allocation.
+ *
+ * Expected width is a multiple of 8; each row is 14-byte aligned.
+ * Does not change pixel values or CFA arrangement.
+ */
+static void crx_repack_14bit_for_mlv(void *dst, uint32_t bytes)
+{
+    uint8_t *out = (uint8_t *) UNCACHEABLE(dst);
+    uint32_t off;
+    for (off = 0; off < bytes; off += 14u)
+    {
+        uint8_t in[14];
+        uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
+        uint16_t *w;
+
+        memcpy(in, out + off, sizeof(in));
+
+        v0 =  in[0] | ((uint32_t)(in[1] & 0x3fu) << 8);
+        v1 = (in[1] >> 6) | ((uint32_t)in[2] << 2) |
+             ((uint32_t)(in[3] & 0x0fu) << 10);
+        v2 = (in[3] >> 4) | ((uint32_t)in[4] << 4) |
+             ((uint32_t)(in[5] & 0x03u) << 12);
+        v3 = (in[5] >> 2) | ((uint32_t)in[6] << 6);
+
+        v4 =  in[7] | ((uint32_t)(in[8] & 0x3fu) << 8);
+        v5 = (in[8] >> 6) | ((uint32_t)in[9] << 2) |
+             ((uint32_t)(in[10] & 0x0fu) << 10);
+        v6 = (in[10] >> 4) | ((uint32_t)in[11] << 4) |
+             ((uint32_t)(in[12] & 0x03u) << 12);
+        v7 = (in[12] >> 2) | ((uint32_t)in[13] << 6);
+
+        /* The ML renderer's get_pixel() reads word 0 bits 15..2,
+         * then word 0 bits 1..0 and word 1 bits 15..4, etc. */
+        w = (uint16_t *)(out + off);
+        w[0] = (uint16_t)((v0 << 2)  | (v1 >> 12));
+        w[1] = (uint16_t)((v1 << 4)  | (v2 >> 10));
+        w[2] = (uint16_t)((v2 << 6)  | (v3 >> 8));
+        w[3] = (uint16_t)((v3 << 8)  | (v4 >> 6));
+        w[4] = (uint16_t)((v4 << 10) | (v5 >> 4));
+        w[5] = (uint16_t)((v5 << 12) | (v6 >> 2));
+        w[6] = (uint16_t)((v6 << 14) | v7);
+    }
 }
 
 /* CMP1 payload after the 8-byte box prefix (Canon CR3 layout).
@@ -358,8 +358,9 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     if (!done.called || done.length != decoded_length ||
         done.destination != UNCACHEABLE(dst))
         return -6;
-    /* The frame is valid and no longer in use by the asynchronous codec.
-     * Dump only the first 512 KiB of one frame for offline inspection. */
-    crx_dump_completed_frame(dst, decoded_length, width, height, actual_length);
+    /* Canon's callback has finished the hardware write.  Convert
+     * its 14-bit LSB-first Bayer layout to the existing ML packed RAW
+     * layout before the buffer reaches mlv_play_render_frame(). */
+    crx_repack_14bit_for_mlv(dst, decoded_length);
     return 0;
 }
