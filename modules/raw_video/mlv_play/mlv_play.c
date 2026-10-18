@@ -1038,7 +1038,7 @@ static void mlv_play_osd_task(void *priv)
                                    (unsigned)m6ii_crx_rom_option);
                     else
                         bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK), 12, 73,
-                                   "CRX: callback wait %us (rom=%X opt=%08X)",
+                                   "CRX: callback wait %ds (rom=%X opt=%08X)",
                                    seconds, (unsigned)m6ii_crx_rom_return,
                                    (unsigned)m6ii_crx_rom_option);
                 }
