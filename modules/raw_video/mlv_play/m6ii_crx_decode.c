@@ -39,7 +39,10 @@ typedef uint32_t (*crx_start_inner_fn)(
 static volatile uint32_t *crx_decoder_manager(void)
 {
     uint32_t addr = MEM(CRX_ALGSMGR_PTR);
-    if (addr < 0x40001000u || addr > 0x7ffffc00u || (addr & 3u))
+    /* ALGSMGR is allocated by ROM 0xE057763C in ordinary DryOS
+     * RAM (often a low cacheable 0x00xxxxxx pointer). Both low
+     * cacheable and high uncached aliases are valid. */
+    if (addr < 0x00010000u || addr > 0x7ffffc00u || (addr & 3u))
         return 0;
     return (volatile uint32_t *)addr;
 }
