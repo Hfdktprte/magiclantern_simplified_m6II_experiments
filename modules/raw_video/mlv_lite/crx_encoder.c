@@ -74,23 +74,6 @@ static void crx_encoder_capture_mode(void)
         crx_mode_mask = mask;
 }
 
-static int crx_stage_frame(
-    void *source, uint32_t source_pitch,
-    uint32_t crop_x_bytes, uint32_t crop_y,
-    uint32_t pitch, uint32_t height)
-{
-    void *started;
-
-    edmac_memcpy_res_lock();
-    started = edmac_copy_rectangle_cbr_start(
-        (void *)0x80300000u, source,
-        source_pitch, crop_x_bytes, crop_y,
-        pitch, 0, 0, pitch, height,
-        0, 0, 0);
-    edmac_memcpy_res_unlock();
-    return started != 0;
-}
-
 static void crx_complete(void *context, void **handles, uint32_t count)
 {
     (void) context;
@@ -362,28 +345,24 @@ int crx_encode_frame(
     if (!source || !destination || !compressed_size ||
         !source_width || !source_height || !width || !height ||
         (source_width & 7u) || (width & 7u) || (crop_x & 7u) ||
+        (source_pitch * 8u) % 14u ||
         source_pitch < source_width * 14u / 8u ||
         crop_x + width > source_width || crop_y + height > source_height ||
         destination_size < 512u)
         return -1;
 
-    uint32_t pitch = width * 14u / 8u;
     if (!crx_sem)
         crx_sem = create_named_semaphore("crx_active", SEM_CREATE_LOCKED);
     if (!crx_sem) return -2;
     while (take_semaphore_now(crx_sem) == 0) {}
 
-    if (!crx_stage_frame(
-            source, source_pitch, crop_x * 14u / 8u, crop_y,
-            pitch, height))
-        return -19;
-
     memset(&descriptor, 0, sizeof(descriptor));
     descriptor.width = width;
     descriptor.height = height;
     descriptor.bits_per_pixel = 14;
-    descriptor.source = 0x80300000u;
-    descriptor.stride_pixels = width;
+    descriptor.source = (uint32_t)source + crop_y * source_pitch +
+                        crop_x * 14u / 8u;
+    descriptor.stride_pixels = source_pitch * 8u / 14u;
     descriptor.unused[0] = 0x001d52c0u;
     descriptor.unused[1] = 0xe0109595u;
     descriptor.unused[3] = 0xe0964910u;

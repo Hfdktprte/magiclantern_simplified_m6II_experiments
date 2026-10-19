@@ -2826,13 +2826,22 @@ void shrink_slot(int slot_index, int new_frame_size)
     ((mlv_vidf_hdr_t*)slots[i].ptr)->blockSize
         = slots[i].size;
 
+    int next_capturing =
+        OUTPUT_M6II_CRX &&
+        (i+1 < total_slot_count) &&
+        (slots[i+1].status == SLOT_CAPTURING);
     int linked =
         (i+1 < total_slot_count) &&
-        (slots[i+1].status == SLOT_FREE || slots[i+1].status == SLOT_RESERVED) &&
+        (slots[i+1].status == SLOT_FREE ||
+         slots[i+1].status == SLOT_RESERVED || next_capturing) &&
         (slots[i+1].ptr == slots[i].ptr + old_size);
 
     if (linked)
     {
+        if (next_capturing)
+            memmove(slots[i+1].ptr - dif_size,
+                    slots[i+1].ptr, VIDF_HDR_SIZE);
+
         /* adjust the next slot from the same chunk (increase its size) */
         slots[i+1].ptr  -= dif_size;
         slots[i+1].size += dif_size;
@@ -2848,9 +2857,9 @@ void shrink_slot(int slot_index, int new_frame_size)
             }
             else
             {
-                /* existing free slots will get shifted, without changing their size */
+                /* existing slots will get shifted, without changing their size */
                 ASSERT(slots[i+1].size - dif_size == max_frame_size);
-                ASSERT(slots[i+1].status == SLOT_FREE);
+                ASSERT(slots[i+1].status == SLOT_FREE || next_capturing);
             }
             shrink_slot(i+1, max_frame_size - VIDF_HDR_SIZE - 4);
             ASSERT(slots[i+1].size == max_frame_size);
@@ -4621,6 +4630,7 @@ void raw_video_rec_task(uint32_t card_index)
         
         int group_size = 0;
         int meta_slots = 0;
+        int waiting_for_frame = 0;
         for (int i = w_head; i != w_tail; INC_MOD(i, COUNT(writing_queue)))
         {
             int slot_index = writing_queue[i];
@@ -4635,6 +4645,7 @@ void raw_video_rec_task(uint32_t card_index)
             {
                 /* frame not yet ready - stop here */
                 ASSERT(i != w_head);
+                waiting_for_frame = 1;
                 break;
             }
 
@@ -4673,6 +4684,15 @@ void raw_video_rec_task(uint32_t card_index)
         int num_frames = MOD(last_grouped - w_head + 1, COUNT(writing_queue));
         
         int free_slots = count_free_slots();
+
+        if (OUTPUT_M6II_CRX && fps > 50000 && waiting_for_frame &&
+            num_frames < 9 && free_slots > 12)
+        {
+            if (card_spanning)
+                give_semaphore(write_queue_sem);
+            msleep(1);
+            continue;
+        }
         
         /* if we are about to overflow, save a smaller number of frames, so they can be freed quicker */
         if (measured_write_speeds[card_index])
