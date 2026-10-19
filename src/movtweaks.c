@@ -1000,12 +1000,12 @@ static struct menu_entry m6ii_customize_buttons_menu[] = {
         .submenu_width = 650,
         .children = (struct menu_entry[]) {
             {
-                .name = "UP button",
+                .name = "UP/DOWN buttons",
                 .priv = &movie_custom_updown_iso,
                 .max = 1,
                 .choices = CHOICES("Off", "ISO"),
                 .icon_type = IT_DICE_OFF,
-                .help = "Use UP to increase ISO by one stop.",
+                .help = "Use UP/DOWN to change ISO by one stop.",
                 .depends_on = DEP_MOVIE_MODE,
             },
             {

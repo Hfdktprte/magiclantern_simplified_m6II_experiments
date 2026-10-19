@@ -73,9 +73,9 @@ extern void GUI_SetLvDispSizeValue(int zoom);
 
 void m6ii_movie_iso_step(int sign)
 {
-    /* Full-stop movie ISO sequence: 100 through 6400. */
+    /* Full-stop movie ISO sequence: 100 through 800. */
     static const uint8_t m6ii_movie_iso_raw[] = {
-        72, 80, 88, 96, 104, 112, 120
+        72, 80, 88, 96
     };
 
     int current_raw = lens_info.raw_iso;
@@ -160,7 +160,7 @@ static void m6ii_star_button_action(void)
 
 static int handle_m6ii_movie_buttons_direct(struct event *event)
 {
-    /* M6 II movie shortcuts: UP raises ISO; SET toggles 1x/10x zoom. */
+    /* M6 II movie shortcuts: UP/DOWN changes ISO; SET toggles 1x/10x zoom. */
     if (!lv || gui_menu_shown())
         return 1;
 
@@ -196,6 +196,14 @@ static int handle_m6ii_movie_buttons_direct(struct event *event)
 
         if (event->param == 0x40)
             return 0;
+
+        uint32_t switch_state = MEM(0xC938);
+        if (event->param == 0xA4 && event->arg == 1 && switch_state &&
+            *(volatile int8_t *)(switch_state + 0x105) == 1)
+        {
+            m6ii_movie_iso_step(-1);
+            return 0;
+        }
 
     }
 
