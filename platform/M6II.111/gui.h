@@ -32,6 +32,8 @@
 #define BGMT_UNPRESS_UP              0x40
 #define BGMT_PRESS_DOWN              0x41
 #define BGMT_UNPRESS_DOWN            0x42
+#define BGMT_PRESS_AE_LOCK           0x47
+#define BGMT_UNPRESS_AE_LOCK         0x48
 
 #define BGMT_PRESS_HALFSHUTTER       0x9C // unpress 0x9D
 

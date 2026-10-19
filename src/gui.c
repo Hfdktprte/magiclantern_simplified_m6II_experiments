@@ -66,7 +66,7 @@ struct semaphore * gui_sem;
 #ifdef CONFIG_M6II
 extern int movie_custom_updown_iso;
 extern int movie_custom_set_x10;
-extern int movie_custom_info_action;
+extern int movie_custom_star_action;
 extern int is_round_iso(int iso);
 extern int GUI_GetLvDispSizeValue(void);
 extern void GUI_SetLvDispSizeValue(int zoom);
@@ -107,11 +107,11 @@ void m6ii_movie_iso_step(int sign)
     }
 }
 
-static void m6ii_info_button_action(void)
+static void m6ii_star_button_action(void)
 {
     int value;
 
-    switch (movie_custom_info_action)
+    switch (movie_custom_star_action)
     {
         case 1:
             value = menu_get_value_from_script("RAW video", "Preview");
@@ -164,14 +164,14 @@ static int handle_m6ii_movie_buttons_direct(struct event *event)
     if (!lv || gui_menu_shown())
         return 1;
 
-    if (movie_custom_info_action && is_movie_mode() && !IS_FAKE(event))
+    if (movie_custom_star_action && is_movie_mode() && !IS_FAKE(event))
     {
-        if (event->param == BGMT_INFO)
+        if (event->param == BGMT_PRESS_AE_LOCK)
         {
-            m6ii_info_button_action();
+            m6ii_star_button_action();
             return 0;
         }
-        if (event->param == BGMT_UNPRESS_INFO)
+        if (event->param == BGMT_UNPRESS_AE_LOCK)
             return 0;
     }
 
