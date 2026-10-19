@@ -2318,36 +2318,69 @@ static LVINFO_UPDATE_FUNC(recording_status)
 
 static uint8_t m6ii_rec_status_background[M6II_REC_STATUS_W * M6II_REC_STATUS_H];
 static int m6ii_rec_status_background_valid = 0;
+static int m6ii_rec_status_background_x;
+static int m6ii_rec_status_background_y;
+static int m6ii_rec_status_background_w;
+static int m6ii_rec_status_background_h;
 
-static void m6ii_rec_status_background_update(int restore)
+static void m6ii_rec_status_background_prepare(int x, int y, int w, int h)
 {
     uint8_t *vram = bmp_vram();
     if (!vram)
         return;
 
-    for (int y = 0; y < M6II_REC_STATUS_H; y++)
+    if (m6ii_rec_status_background_valid)
     {
-        uint8_t *screen = vram +
-            (M6II_REC_STATUS_Y + y) * BMPPITCH +
-            M6II_REC_STATUS_X;
-        uint8_t *saved = m6ii_rec_status_background +
-            y * M6II_REC_STATUS_W;
+        for (int row = 0; row < m6ii_rec_status_background_h; row++)
+        {
+            uint8_t *screen = vram +
+                (m6ii_rec_status_background_y + row) * BMPPITCH +
+                m6ii_rec_status_background_x;
+            uint8_t *saved = m6ii_rec_status_background +
+                row * M6II_REC_STATUS_W;
 
-        if (restore)
-            memcpy(screen, saved, M6II_REC_STATUS_W);
-        else
-            memcpy(saved, screen, M6II_REC_STATUS_W);
+            memcpy(screen, saved, m6ii_rec_status_background_w);
+        }
+
+        ml_refresh_display_needed = 1;
     }
 
-    if (restore)
-        ml_refresh_display_needed = 1;
+    if (!m6ii_rec_status_background_valid ||
+        x != m6ii_rec_status_background_x ||
+        y != m6ii_rec_status_background_y ||
+        w != m6ii_rec_status_background_w ||
+        h != m6ii_rec_status_background_h)
+    {
+        m6ii_rec_status_background_x = x;
+        m6ii_rec_status_background_y = y;
+        m6ii_rec_status_background_w = w;
+        m6ii_rec_status_background_h = h;
+
+        for (int row = 0; row < h; row++)
+        {
+            uint8_t *screen = vram + (y + row) * BMPPITCH + x;
+            uint8_t *saved = m6ii_rec_status_background +
+                row * M6II_REC_STATUS_W;
+
+            memcpy(saved, screen, w);
+        }
+
+        m6ii_rec_status_background_valid = 1;
+    }
 }
 
 static void draw_recording_status_top_right()
 {
+    int y = get_ml_topbar_pos();
+
+    if (cam_m6ii)
+        m6ii_rec_status_background_prepare(
+            M6II_REC_STATUS_X, y,
+            M6II_REC_STATUS_W, 32
+        );
+
     char status[24];
     int color = update_status(status, sizeof(status));
-    int y = get_ml_topbar_pos();
     int h = 32;
     int pad = 6;
     int w = bmp_string_width(FONT_MED_LARGE, status) + pad * 2;
@@ -2457,17 +2490,10 @@ void show_recording_status()
                  * the crop mask or exposing the preview layer underneath.
                  */
                 if (cam_m6ii)
-                {
-                    if (m6ii_rec_status_background_valid)
-                    {
-                        m6ii_rec_status_background_update(1);
-                    }
-                    else
-                    {
-                        m6ii_rec_status_background_update(0);
-                        m6ii_rec_status_background_valid = 1;
-                    }
-                }
+                    m6ii_rec_status_background_prepare(
+                        M6II_REC_STATUS_X, M6II_REC_STATUS_Y,
+                        M6II_REC_STATUS_W, M6II_REC_STATUS_H
+                    );
 
                 /* Use the same status as the LVInfo indicator */
                 char status[16];
@@ -4451,9 +4477,11 @@ void raw_video_rec_task(uint32_t card_index)
 
 #ifdef CONFIG_M6II
         /* Clear idle monitoring overlays before RAW recording takes ownership. */
+        ml_refresh_display_pause();
         BMP_LOCK(clrscr();)
-        rgba_buffer_clear();
-        refresh_yuv_from_rgb();
+        m6ii_rec_status_background_valid = 0;
+        rgba_buffer_present();
+        ml_refresh_display_resume();
 #endif
 
         mlv_rec_call_cbr(MLV_REC_EVENT_PREPARING, NULL);

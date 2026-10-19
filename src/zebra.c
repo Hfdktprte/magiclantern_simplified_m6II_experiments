@@ -171,12 +171,13 @@ static CONFIG_INT("disp.mode", disp_mode, 0);
 #ifdef CONFIG_M6II
 static CONFIG_INT("video.hide_overlays", hide_overlays, 0);
 static CONFIG_INT("video.recording_overlay_mode", recording_overlay_mode, 0);
+static int(*mlv_lite_raw_recording_state)(void) = MODULE_FUNCTION(mlv_lite_raw_recording_state);
 #endif
 
 int hide_overlays_while_recording()
 {
 #ifdef CONFIG_M6II
-    return hide_overlays && RECORDING;
+    return hide_overlays && (RECORDING || mlv_lite_raw_recording_state() != 0);
 #else
     return 0;
 #endif
@@ -259,10 +260,6 @@ static CONFIG_INT( "zebra.thr.hi",    zebra_level_hi, 99 );
 static CONFIG_INT( "zebra.thr.lo",    zebra_level_lo, 0 );
 static CONFIG_INT( "zebra.rec", zebra_rec,  1 );
 static CONFIG_INT( "zebra.raw.under", zebra_raw_underexposure,  1 );
-
-#ifdef CONFIG_M6II
-static int(*mlv_lite_raw_recording_state)(void) = MODULE_FUNCTION(mlv_lite_raw_recording_state);
-#endif
 
 #define MZ_ZOOM_WHILE_RECORDING 1
 #define MZ_ZOOMREC_N_FOCUS_RING 2
@@ -4761,7 +4758,7 @@ livev_hipriority_task( void* unused )
         if (electronic_level && k % 2)
         {
             #ifdef CONFIG_M6II
-            BMP_LOCK( if (lv) { show_electronic_level(); electronic_level_redraw_number(); } )
+            BMP_LOCK( if (lv && !hide_overlays_while_recording()) { show_electronic_level(); electronic_level_redraw_number(); } )
             #else
             BMP_LOCK( if (lv) show_electronic_level(); )
             #endif

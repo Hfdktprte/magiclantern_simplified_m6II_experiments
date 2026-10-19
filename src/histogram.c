@@ -390,6 +390,11 @@ void hist_draw_image(
     unsigned        y_origin
 )
 {
+    #ifdef CONFIG_M6II
+    if (hide_overlays_while_recording())
+        return;
+    #endif
+
     #ifdef FEATURE_RAW_HISTOGRAM
     if (RAW_HISTOBAR_ENABLED && lv && can_use_raw_overlays_menu())
         return;
