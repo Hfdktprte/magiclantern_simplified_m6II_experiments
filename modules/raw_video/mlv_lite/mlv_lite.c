@@ -2143,11 +2143,42 @@ static REQUIRES(ShootTask)
 void raw_lv_request_update()
 {
     static int raw_lv_requested = 0;
+    static uint32_t video_mode = UINT_MAX;
+    static int video_mode_changed_at = 0;
+
+    uint32_t current_video_mode =
+        (video_mode_resolution & 0xFF) |
+        ((video_mode_crop & 0xFF) << 8) |
+        ((video_mode_fps_x100 & 0xFFFF) << 16);
+
+    extern int ml_started;
+    if (!ml_started)
+    {
+        video_mode = UINT_MAX;
+        return;
+    }
 
     if (raw_video_enabled && lv && is_movie_mode())
     {
+        if (current_video_mode != video_mode)
+        {
+            video_mode = current_video_mode;
+            video_mode_changed_at = get_ms_clock();
+
+            if (raw_lv_requested && RAW_IS_IDLE)
+            {
+                raw_video_disable();
+                raw_lv_requested = 0;
+            }
+            return;
+        }
+
         if (!raw_lv_requested)
         {
+            if (get_ms_clock() - video_mode_changed_at < 500 ||
+                gui_state != GUISTATE_IDLE || !liveview_display_idle())
+                return;
+
             raw_video_enable();
             raw_lv_requested = 1;
         }
@@ -2159,6 +2190,7 @@ void raw_lv_request_update()
             raw_video_disable();
             raw_lv_requested = 0;
         }
+        video_mode = UINT_MAX;
     }
 }
 
