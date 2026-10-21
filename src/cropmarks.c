@@ -277,7 +277,7 @@ static void cropmarks_draw_frame()
         int x2 = (cropmarks_x & 0xFFFF);
         int y1 = (cropmarks_y >> 16);
         int y2 = (cropmarks_y & 0xFFFF);
-        bmp_draw_rect(COLOR_GRAY(70), x1, y1, x2-x1, y2-y1);
+        bmp_draw_rect(recording_overlay_hide_outline() ? COLOR_BLACK : COLOR_GRAY(70), x1, y1, x2-x1, y2-y1);
         bmp_draw_rect(COLOR_BLACK, x1-1, y1-1, x2-x1+2, y2-y1+2);
         //~ draw_line(x1,y1,x2,y2,COLOR_RED);
         //~ draw_line(x1,y2,x2,y1,COLOR_RED);
@@ -441,7 +441,8 @@ static int cropmark_cache_get_signature()
                 : (crop_index * 13579 + crop_enabled * 14567 + cropmarks_x * 1601 + cropmarks_y * 481)
         )
         + (hdmi_code + EXT_MONITOR_RCA) * 315 +                     /* force redraw when changing display type (LCD, HDMI, SD) */
-        os.x0*811 + os.y0*467 + os.x_ex*571 + os.y_ex*487 +         /* force redraw when bitmap parameters changed */
+        os.x0*811 + os.y0*467 + os.x_ex*571 + os.y_ex*487 +
+        (recording_overlay_hide_outline() ? 0x1234 : 0) +         /* force redraw when bitmap parameters changed */
         (is_movie_mode() ? 113 : 0) + video_mode_resolution * 8765; /* force redraw when video resolution changed, or when switching between video and photo mode */
     return sig;
 }
@@ -541,6 +542,7 @@ static void FAST default_movie_cropmarks()
 
     int crop_x = cropmarks_x;
     int crop_y = cropmarks_y;
+    int hide_outline = recording_overlay_hide_outline();
     
     if(crop_x == -1 || crop_y == -1)
     {
@@ -577,7 +579,7 @@ static void FAST default_movie_cropmarks()
                 /* default cropmarks are black */
                 /* border pixels should be brighter, to be visible in dark */
                 int border = (x > x1-2 && x < x2+2 && y > y1-2 && y < y2+2);
-                newcolor = border ? COLOR_GRAY(70) : COLOR_BLACK;
+                newcolor = border && !hide_outline ? COLOR_GRAY(70) : COLOR_BLACK;
             }
             
             if (newcolor)

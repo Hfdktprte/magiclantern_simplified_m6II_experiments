@@ -158,6 +158,7 @@ static CONFIG_INT("raw.dolly", dolly_mode, 0);
 #define FRAMING_PANNING (dolly_mode == 1)
 
 static CONFIG_INT("raw.preview", preview_mode, 0);
+static CONFIG_INT("raw.border.type", border_type, 0);
 static CONFIG_INT("raw.kill.gd", kill_gd, 0);
 static CONFIG_INT("raw.rec.timer.style", rec_timer_style, 0);
 static CONFIG_INT("raw.rec.timer.rate", rec_timer_rate, 0);
@@ -515,6 +516,11 @@ static void m6ii_gyro_hide_saved_notification(void *unused)
 int mlv_lite_raw_recording_state()
 {
     return raw_recording_state;
+}
+
+int mlv_lite_raw_border_no_outline(void)
+{
+    return raw_video_enabled && border_type;
 }
 
 #define VIDF_HDR_SIZE 64
@@ -5200,6 +5206,16 @@ static MENU_UPDATE_FUNC(raw_playback_update)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Record a video clip first.");
 }
 
+static MENU_UPDATE_FUNC(border_type_update)
+{
+    static int previous = -1;
+    if (previous != border_type)
+    {
+        previous = border_type;
+        crop_set_dirty(10);
+    }
+}
+
 static struct menu_entry raw_video_menu[] =
 {
     {
@@ -5259,6 +5275,13 @@ static struct menu_entry raw_video_menu[] =
                          "Slow (not real-time) and low-resolution, but has correct framing.\n"
                          "Freeze LiveView for more speed; uses 'Framing' preview if Global Draw ON.\n",
                 .depends_on = DEP_GLOBAL_DRAW,
+            },
+            {
+                .name = "Border type",
+                .priv = &border_type,
+                .max = 1,
+                .choices = CHOICES("White Outline", "No Outline"),
+                .update = border_type_update,
             },
             {
                 .name = "Kill global draw",
@@ -6025,12 +6048,14 @@ static unsigned int raw_rec_init()
             e->shidden = 1;
             card_spanning = 0; /* Just to make sure */
         }
+        if (!cam_m6ii && streq(e->name, "Border type"))
+            e->shidden = 1;
     }
 
     int version = get_digic_version();
     if (version > 5)
     { // hide features unsupported on modern cams
-        raw_video_menu->children[11].shidden = 1; // Hide "Small hacks"
+        raw_video_menu->children[12].shidden = 1; // Hide "Small hacks"
         small_hacks = 0;
     }
     if (version != 5 && !cam_m6ii)
@@ -6146,6 +6171,7 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(card_spanning)
     MODULE_CONFIG(dolly_mode)
     MODULE_CONFIG(preview_mode)
+    MODULE_CONFIG(border_type)
     MODULE_CONFIG(kill_gd)
     MODULE_CONFIG(rec_timer_style)
     MODULE_CONFIG(rec_timer_rate)

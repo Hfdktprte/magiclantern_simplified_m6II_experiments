@@ -172,6 +172,7 @@ static CONFIG_INT("disp.mode", disp_mode, 0);
 static CONFIG_INT("video.hide_overlays", hide_overlays, 0);
 static CONFIG_INT("video.recording_overlay_mode", recording_overlay_mode, 0);
 static int(*mlv_lite_raw_recording_state)(void) = MODULE_FUNCTION(mlv_lite_raw_recording_state);
+static int(*mlv_lite_raw_border_no_outline)(void) = MODULE_FUNCTION(mlv_lite_raw_border_no_outline);
 #endif
 
 int hide_overlays_while_recording()
@@ -187,6 +188,15 @@ static int recording_overlay_show_border()
 {
 #ifdef CONFIG_M6II
     return hide_overlays_while_recording() && recording_overlay_mode >= 1;
+#else
+    return 0;
+#endif
+}
+
+static int recording_overlay_hide_outline()
+{
+#ifdef CONFIG_M6II
+    return recording_overlay_mode > 0 && mlv_lite_raw_border_no_outline();
 #else
     return 0;
 #endif
