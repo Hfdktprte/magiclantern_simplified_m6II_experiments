@@ -106,6 +106,18 @@ static int cam_100d = 0;
 static int cam_1100d = 0;
 static int cam_m6ii = 0;
 
+#define M6II_EDMAC_COMPLETE_CBR_TABLE 0x0007D844u
+#define M6II_RAWPRO_STATE_BASE 0x0001A6FCu
+
+typedef void (*m6ii_hfr_cbr_fn)(void *);
+
+static struct msg_queue *m6ii_hfr_frame_mq;
+static volatile int m6ii_hfr_capture_active;
+static m6ii_hfr_cbr_fn m6ii_hfr_raw_cbr;
+static void *m6ii_hfr_raw_ctx;
+static int m6ii_hfr_rawpro_switched;
+static uint32_t m6ii_hfr_saved_source[2];
+
 static int cam_5d3 = 0;
 static int cam_5d3_113 = 0;
 static int cam_5d3_123 = 0;
@@ -1698,6 +1710,9 @@ static MENU_UPDATE_FUNC(h264_proxy_update)
 
 static inline int use_h264_proxy()
 {
+    if (cam_m6ii && video_mode_fps_x100 > 10000)
+        return 0;
+
     if (!h264_proxy_menu)
     {
         return 0;
@@ -3599,6 +3614,116 @@ void process_frame(int next_fullsize_buffer_pos)
     return;
 }
 
+static void m6ii_hfr_set_source(uint32_t type, uint32_t selector)
+{
+    uint32_t source[2] = { type, selector };
+    ((void (*)(uint32_t, uint32_t, const void *, uint32_t))0xE0547705u)(
+        8u, 0u, source, sizeof(source));
+}
+
+static int m6ii_hfr_rawpro_set(int enable)
+{
+    uint32_t mode = enable ? 14u : 6u;
+
+    if (enable)
+    {
+        if (m6ii_hfr_rawpro_switched)
+            return 1;
+        m6ii_hfr_saved_source[0] = MEM(0x00049628u);
+        m6ii_hfr_saved_source[1] = MEM(0x0004962Cu);
+        m6ii_hfr_set_source(10u, 7u);
+        m6ii_hfr_rawpro_switched = 1;
+    }
+    else
+    {
+        if (!m6ii_hfr_rawpro_switched)
+            return 1;
+        m6ii_hfr_set_source(m6ii_hfr_saved_source[0],
+                            m6ii_hfr_saved_source[1]);
+    }
+
+    if (((uint32_t (*)(void))0xE0663D29u)() & 1u)
+        goto fail;
+
+    uint32_t timeout = get_ms_clock() + 1500u;
+    while ((int32_t)(timeout - get_ms_clock()) > 0)
+    {
+        if (MEM(M6II_RAWPRO_STATE_BASE + 0x1Cu) == mode &&
+            MEM(M6II_RAWPRO_STATE_BASE + 0x0Cu) == 1u)
+        {
+            if (!enable)
+                m6ii_hfr_rawpro_switched = 0;
+            return 1;
+        }
+        msleep(5);
+    }
+
+fail:
+    if (enable)
+    {
+        m6ii_hfr_set_source(m6ii_hfr_saved_source[0],
+                            m6ii_hfr_saved_source[1]);
+        m6ii_hfr_rawpro_switched = 0;
+    }
+    return 0;
+}
+
+static void FAST m6ii_hfr_raw_complete(void *unused)
+{
+    (void)unused;
+
+    if (m6ii_hfr_raw_cbr)
+        m6ii_hfr_raw_cbr(m6ii_hfr_raw_ctx);
+
+    if (!m6ii_hfr_capture_active || !RAW_IS_RECORDING || buffer_full)
+        return;
+
+    int completed = fullsize_buffer_pos;
+    int next = (completed + 1) % 2;
+    raw_lv_redirect_edmac(fullsize_buffers[next]);
+    fullsize_buffer_pos = next;
+
+    if (msg_queue_post(m6ii_hfr_frame_mq, completed))
+        buffer_full = 1;
+}
+
+static void m6ii_hfr_frame_task(void *unused)
+{
+    (void)unused;
+    while (1)
+    {
+        uint32_t buffer;
+        msg_queue_receive(m6ii_hfr_frame_mq, (struct event **)&buffer, 0);
+        if (m6ii_hfr_capture_active && RAW_IS_RECORDING && buffer < 2)
+            NO_THREAD_SAFETY_CALL(process_frame)((int)buffer);
+    }
+}
+
+static int m6ii_hfr_capture_start(void)
+{
+    volatile uintptr_t *entry = (volatile uintptr_t *)
+        (M6II_EDMAC_COMPLETE_CBR_TABLE + 3u * 8u);
+    if (!entry[0] || entry[0] == 0xE0580147u)
+        return 0;
+
+    m6ii_hfr_raw_cbr = (m6ii_hfr_cbr_fn)entry[0];
+    m6ii_hfr_raw_ctx = (void *)entry[1];
+    entry[0] = (uintptr_t)m6ii_hfr_raw_complete;
+    fullsize_buffer_pos = 0;
+    raw_lv_redirect_edmac(fullsize_buffers[0]);
+    m6ii_hfr_capture_active = 1;
+    return 1;
+}
+
+static void m6ii_hfr_capture_stop(void)
+{
+    volatile uintptr_t *entry = (volatile uintptr_t *)
+        (M6II_EDMAC_COMPLETE_CBR_TABLE + 3u * 8u);
+    m6ii_hfr_capture_active = 0;
+    if (entry[0] == (uintptr_t)m6ii_hfr_raw_complete)
+        entry[0] = (uintptr_t)m6ii_hfr_raw_cbr;
+}
+
 static REQUIRES(LiveViewTask)
 unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 {
@@ -3617,6 +3742,7 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     if (!RAW_IS_RECORDING) return 0;
     if (!raw_lv_settings_still_valid()) { raw_recording_state = RAW_FINISHING; return 0; }
     if (buffer_full) return 0;
+    if (m6ii_hfr_capture_active) return 0;
     
     /* double-buffering */
     raw_lv_redirect_edmac(fullsize_buffers[fullsize_buffer_pos % 2]);
@@ -4461,6 +4587,9 @@ void raw_video_rec_task(uint32_t card_index)
     int last_processed_frame = 0;
     int fps = 1;
     int gyro_saved = 0;
+    int m6ii_hfr_path_active = 0;
+    int m6ii_hfr_hook_active = 0;
+    int m6ii_hfr_requested = cam_m6ii && video_mode_fps_x100 > 10000;
 
     written_total[card_index] = 0; /* in bytes */
     writing_time[card_index] = 0;
@@ -4529,6 +4658,13 @@ void raw_video_rec_task(uint32_t card_index)
             }
         }
 
+        if (m6ii_hfr_requested)
+        {
+            if (!m6ii_hfr_rawpro_set(1))
+                goto cleanup;
+            m6ii_hfr_path_active = 1;
+        }
+
         /* disable Canon's powersaving (30 min in LiveView) */
         powersave_prohibit();
         /* wait for two frames to be sure everything is refreshed */
@@ -4536,7 +4672,15 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* detect raw parameters (geometry, black level etc) */
         raw_set_dirty();
-        if (!raw_update_params())
+        int raw_params_ok = raw_update_params();
+        for (int retry = 0; m6ii_hfr_requested && !raw_params_ok && retry < 8;
+             retry++)
+        {
+            wait_lv_frames(1);
+            raw_set_dirty();
+            raw_params_ok = raw_update_params();
+        }
+        if (!raw_params_ok)
         {
             NotifyBox(5000, "Raw detect error");
             goto cleanup;
@@ -4580,6 +4724,13 @@ void raw_video_rec_task(uint32_t card_index)
         }
         hack_liveview(0);
         liveview_hacked = 1;
+
+        if (m6ii_hfr_requested)
+        {
+            if (!m6ii_hfr_capture_start())
+                goto cleanup;
+            m6ii_hfr_hook_active = 1;
+        }
 
         /* try a sync beep (not very precise, but better than nothing) */
         if(sync_beep)
@@ -4951,6 +5102,11 @@ abort_and_check_early_stop:
     
     /* done, this will stop the vsync CBR and the copying task */
     raw_recording_state = RAW_FINISHING;
+    if (card_index == 0 && m6ii_hfr_hook_active)
+    {
+        m6ii_hfr_capture_stop();
+        m6ii_hfr_hook_active = 0;
+    }
     m6ii_gyro_stop();
     if (card_index == 0)
         m6ii_gyro_pack(1);
@@ -4958,6 +5114,12 @@ abort_and_check_early_stop:
 
     /* wait until the other tasks calm down */
     wait_lv_frames(2);
+
+    if (card_index == 0 && m6ii_hfr_path_active)
+    {
+        m6ii_hfr_rawpro_set(0);
+        m6ii_hfr_path_active = 0;
+    }
 
     /* signal end of recording to the compression task */
     msg_queue_post(compress_mq, INT_MIN);
@@ -5079,6 +5241,16 @@ abort_and_check_early_stop:
     }
 
 cleanup:
+    if (card_index == 0 && m6ii_hfr_hook_active)
+    {
+        m6ii_hfr_capture_stop();
+        m6ii_hfr_hook_active = 0;
+    }
+    if (card_index == 0 && m6ii_hfr_path_active)
+    {
+        m6ii_hfr_rawpro_set(0);
+        m6ii_hfr_path_active = 0;
+    }
     if (f)
         finish_chunk(f, card_index);
     if (card_index == 0)
@@ -6118,6 +6290,10 @@ static unsigned int raw_rec_init()
 
     if (cam_m6ii)
     {
+        m6ii_hfr_frame_mq = msg_queue_create("m6ii_hfr_frames", 8);
+        ASSERT(m6ii_hfr_frame_mq);
+        ASSERT(((uint32_t)task_create("m6ii_hfr_frames", 0x0E, 0x1000,
+            m6ii_hfr_frame_task, NULL) & 1) == 0);
         m6ii_preview_yuv = malloc(
             M6II_PREVIEW_YUV_PITCH * M6II_PREVIEW_HEIGHT
         );
@@ -6139,6 +6315,8 @@ static unsigned int raw_rec_init()
 
 static unsigned int raw_rec_deinit()
 {
+    if (cam_m6ii)
+        m6ii_hfr_capture_stop();
     m6ii_crx_disable_pack();
     m6ii_preview_task_running = 0;
     if (cam_m6ii)
