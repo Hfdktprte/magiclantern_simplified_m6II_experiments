@@ -75,6 +75,8 @@
 #include "timer.h"
 #include "ml-cbr.h"
 #include "crx_encoder.h"
+#include <m6ii-5k.h>
+static volatile int crx_5k_ready, crx_5k_take;
 #include "../../silent/lossless.h"
 #include <string.h>
 #include "ml-cbr.h"
@@ -131,7 +133,14 @@ static int cam_5d3_123 = 0;
  **/
 
 static const int resolution_presets_x[] = {  640,  960,  1280,  1600,  1920,  2240,  2560,  2880,  3072,  3520,  4096,  5796 };
-#define  RESOLUTION_CHOICES_X CHOICES("640","960","1280","1600","1920","2240","2560","2880","3072","3520","4096","5796")
+static const char *normal_resolution_choices[] = {"640","960","1280","1600","1920","2240","2560","2880","3072","3520","4096","5796"};
+static char stream5k_resolution_label[20];
+static const char *stream5k_resolution_choices[] = {stream5k_resolution_label};
+static int stream5k_choice;
+/* 1: release old RAW request; 2: waiting to reacquire after native restart. */
+static volatile int stream5k_source_changed;
+static volatile int stream5k_restore_pending;
+
 
 static const int aspect_ratio_presets_num[]      = {   5,    4,    3,       8,      25,     239,     235,      22,    2,     185,     16,    5,    3,    4,    12,    1175,    1,    1 };
 static const int aspect_ratio_presets_den[]      = {   1,    1,    1,       3,      10,     100,     100,      10,    1,     100,      9,    3,    2,    3,    10,    1000,    1,    2 };
@@ -573,6 +582,22 @@ static GUARDED_BY(settings_sem) int valid_slot_count = 0;           /* total min
 static GUARDED_BY(LiveViewTask) int capture_slot = -1;              /* in what slot are we capturing now (index) */
 static volatile                 int force_new_buffer = 0;           /* if some other task decides it's better to search for a new buffer */
 
+/* Native-size byte ring from review; ordinary modes retain their allocator. */
+#define CRX_5K_RING_REGIONS     16
+#define CRX_5K_AUDIO_SLOTS      4
+#define CRX_5K_AUDIO_SLOT_SIZE  (2 << 20)
+static int crx_5k_ring = 0;                 /* this take's slots are a ring */
+static int crx_5k_ring_first = 0;           /* index of the first ring slot */
+static int crx_5k_ring_nreg = 0;
+static struct { void *base; uint32_t size; uint32_t start; } crx_5k_ring_reg[CRX_5K_RING_REGIONS];
+static uint32_t crx_5k_ring_total = 0;      /* bytes in all regions */
+static uint64_t crx_5k_ring_head = 0;       /* next allocation: bytes since the take started */
+static uint32_t crx_5k_ring_head_at = 0;    /* the same, within the ring (0 .. total - 1) */
+static uint64_t crx_5k_ring_pos[COUNT(slots)];  /* where each live ring slot starts */
+static uint32_t crx_5k_ring_at[COUNT(slots)];   /* the same, within the ring */
+static int crx_5k_ring_last_size = 0;       /* last frame's slot size, for free estimates */
+
+
 
 static GUARDED_BY(LiveViewTask) int writing_queue[COUNT(slots)+1];  /* queue of completed frames (slot indices) waiting to be saved */
 static GUARDED_BY(LiveViewTask) int writing_queue_tail = 0;         /* place captured frames here */
@@ -844,7 +869,7 @@ static void refresh_cropmarks()
 {
     int framing_preview = raw_rec_should_preview();
 
-    if (lv_dispsize > 1 ||
+    if (lv_dispsize > 1 || stream5k_restore_pending ||
         (!cam_m6ii && framing_preview) ||
         !raw_video_enabled)
     {
@@ -852,6 +877,15 @@ static void refresh_cropmarks()
         return;
     }
 
+    if (cam_m6ii && m6ii_5k_enabled)
+    {
+        /* Native preview displays x144..5376, y72..3560 (no info-bar fit). */
+        int x1=MAX(skip_x,144), y1=MAX(skip_y,72);
+        int x2=MIN(skip_x+res_x,5376), y2=MIN(skip_y+res_y,3560);
+        set_movie_cropmarks(RAW2BM_X(x1),RAW2BM_Y(y1),
+                           RAW2BM_DX(x2-x1),RAW2BM_DY(y2-y1));
+        return;
+    }
     if (cam_m6ii)
     {
         /*
@@ -947,6 +981,32 @@ static int calc_res_y(int res_x, int max_res_y, int num, int den, float squeeze)
     }
 }
 
+/* Fit the selected normal aspect preset inside a stream's usable window. */
+static void fit_resolution(int max_width,int max_height,int *width,int *height)
+{
+    int num=aspect_ratio_presets_num[aspect_ratio_index];
+    int den=aspect_ratio_presets_den[aspect_ratio_index];
+    int x=max_width;
+    if (calc_res_y_unclamped(x,num,den,1.0f)>max_height+2)
+        x=(max_height*num/den)&~7;
+    *width=x;
+    *height=calc_res_y(x,max_height,num,den,1.0f);
+}
+static void stream5k_resolution(int *width,int *height)
+{
+    fit_resolution(5232,2944,width,height);
+    *height&=~7;
+}
+/* Display the selected crop while physical RAW geometry is being restored. */
+static void menu_resolution(int *width,int *height)
+{
+    if (m6ii_5k_selected) stream5k_resolution(width,height);
+    else if ((m6ii_5k_enabled || m6ii_5k_transition || stream5k_restore_pending) &&
+             cam_m6ii && video_mode_resolution==5 && lv_dispsize==1)
+        fit_resolution(MIN(resolution_presets_x[resolution_index_x]+res_x_fine,3480),1958,width,height);
+    else {*width=res_x;*height=res_y;}
+}
+
 /* fixme: called from many tasks */
 static REQUIRES(LiveViewTask)
 void update_cropping_offsets()
@@ -977,6 +1037,7 @@ void update_cropping_offsets()
     skip_x = sx;
     skip_y = sy;
     
+    if (m6ii_5k_enabled) skip_x = (skip_x+7)&~15;
     refresh_cropmarks();
     
     /* mv640crop needs this to center the recorded image */
@@ -1010,7 +1071,7 @@ void update_resolution_params()
      * Keep the limit stream-dependent (4K, FHD, zoom/crop modes all report
      * their own raw_info.jpeg.height), rather than hardcoding one mode.
      */
-    if (cam_m6ii && max_res_y > 8)
+    if (cam_m6ii && !m6ii_5k_enabled && max_res_y > 8)
         max_res_y = (max_res_y - 8) & ~1;
 
     /* squeeze factor */
@@ -1059,6 +1120,9 @@ void update_resolution_params()
     }
 
     res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
+    if (m6ii_5k_enabled) stream5k_resolution(&res_x,&res_y);
+    if ((!m6ii_5k_enabled && !stream5k_source_changed) ||
+        (m6ii_5k_enabled && m6ii_5k_selected)) stream5k_restore_pending=0;
 
     if (!OUTPUT_COMPRESSION)
     {
@@ -1147,8 +1211,164 @@ static char* guess_aspect_ratio(int res_x, int res_y)
     return msg;
 }
 
+/* ring position of the oldest frame not yet written (the head if none) */
+static uint64_t crx_5k_ring_tail()
+{
+    uint64_t tail = crx_5k_ring_head;
+    for (int i = crx_5k_ring_first; i < total_slot_count; i++)
+    {
+        if (slots[i].ptr && (slots[i].status == SLOT_CAPTURING || slots[i].status == SLOT_FULL ||
+                             slots[i].status == SLOT_WRITING) && crx_5k_ring_pos[i] < tail)
+        {
+            tail = crx_5k_ring_pos[i];
+        }
+    }
+    return tail;
+}
+
+/* a slot of exactly size bytes at the ring's head (skipping the rest of a
+ * region it doesn't fit in), unless that reaches frames not written yet;
+ * -1 if full */
+static int crx_5k_ring_alloc(int size)
+{
+    uint32_t old = cli();
+    int d = -1;
+    for (int i = crx_5k_ring_first; i < total_slot_count && d < 0; i++)
+    {
+        if (!slots[i].ptr && slots[i].status == SLOT_RESERVED)
+        {
+            d = i;
+        }
+    }
+    uint64_t tail = crx_5k_ring_tail();
+    uint64_t p = crx_5k_ring_head;
+    uint32_t at = crx_5k_ring_head_at;
+    int r = -1;
+    for (int tries = 0; d >= 0 && tries <= crx_5k_ring_nreg; tries++)
+    {
+        int k = 0;
+        while (k < crx_5k_ring_nreg - 1 && at >= crx_5k_ring_reg[k + 1].start)
+        {
+            k++;
+        }
+        uint32_t off = at - crx_5k_ring_reg[k].start;
+        if (off + size <= crx_5k_ring_reg[k].size)
+        {
+            r = k;
+            break;
+        }
+        /* to the next region's start */
+        uint32_t skip = crx_5k_ring_reg[k].size - off;
+        p += skip;
+        at += skip;
+        if (at >= crx_5k_ring_total)
+        {
+            at -= crx_5k_ring_total;
+        }
+    }
+    if (r < 0 || p + size - tail > crx_5k_ring_total)
+    {
+        sei(old);
+        return -1;
+    }
+    slots[d].ptr = crx_5k_ring_reg[r].base + (at - crx_5k_ring_reg[r].start);
+    slots[d].size = size;
+    slots[d].is_meta = 0;
+    crx_5k_ring_pos[d] = p;
+    crx_5k_ring_at[d] = at;
+    crx_5k_ring_head = p + size;
+    crx_5k_ring_head_at = at + size;
+    if (crx_5k_ring_head_at >= crx_5k_ring_total)
+    {
+        crx_5k_ring_head_at -= crx_5k_ring_total;
+    }
+    if (size < max_frame_size)
+    {
+        /* an exact 1:1 frame; CRX reservations are the worst case, their
+         * real size comes with crx_5k_ring_shrink */
+        crx_5k_ring_last_size = size;
+    }
+    sei(old);
+    return d;
+}
+
+static void crx_5k_ring_add_suite(struct memSuite * mem_suite, int fullres_buf_size)
+{
+    if (!mem_suite)
+    {
+        return;
+    }
+    for (struct memChunk * chunk = GetFirstChunkFromSuite(mem_suite); chunk; chunk = GetNextMemoryChunk(mem_suite, chunk))
+    {
+        intptr_t ptr = (intptr_t) GetMemoryAddressOfMemoryChunk(chunk);
+        int size = GetSizeOfMemoryChunk(chunk);
+        if ((void *) ptr == fullsize_buffers[0])
+        {
+            /* the LiveView frame's double-buffer copy (ordinary takes) */
+            ptr += fullres_buf_size;
+            size -= fullres_buf_size;
+        }
+        intptr_t aligned = (ptr + 63) & ~63;
+        size -= aligned - ptr;
+        ptr = aligned;
+        /* the audio slots first */
+        while (total_slot_count < CRX_5K_AUDIO_SLOTS && size >= CRX_5K_AUDIO_SLOT_SIZE)
+        {
+            slots[total_slot_count].ptr = (void *) ptr;
+            slots[total_slot_count].size = CRX_5K_AUDIO_SLOT_SIZE;
+            slots[total_slot_count].payload_size = CRX_5K_AUDIO_SLOT_SIZE;
+            slots[total_slot_count].status = SLOT_FREE;
+            slots[total_slot_count].is_meta = 0;
+            total_slot_count++;
+            valid_slot_count++;
+            ptr += CRX_5K_AUDIO_SLOT_SIZE;
+            size -= CRX_5K_AUDIO_SLOT_SIZE;
+        }
+        size &= ~511;
+        if (size >= max_frame_size && crx_5k_ring_nreg < CRX_5K_RING_REGIONS)
+        {
+            crx_5k_ring_reg[crx_5k_ring_nreg].base = (void *) ptr;
+            crx_5k_ring_reg[crx_5k_ring_nreg].size = size;
+            crx_5k_ring_reg[crx_5k_ring_nreg].start = crx_5k_ring_total;
+            crx_5k_ring_total += size;
+            crx_5k_ring_nreg++;
+        }
+    }
+}
+
+/* returns 1 if there's room for at least two worst-case frames */
+static int crx_5k_ring_setup(int fullres_buf_size)
+{
+    total_slot_count = valid_slot_count = 0;
+    crx_5k_ring_nreg = 0;
+    crx_5k_ring_total = 0;
+    crx_5k_ring_head = 0;
+    crx_5k_ring_head_at = 0;
+    crx_5k_ring_last_size = max_frame_size / 2;
+    crx_5k_ring_add_suite(shoot_mem_suite, fullres_buf_size);
+    crx_5k_ring_add_suite(srm_mem_suite, fullres_buf_size);
+    crx_5k_ring_first = total_slot_count;
+    for (int i = crx_5k_ring_first; i < COUNT(slots); i++)
+    {
+        slots[i].ptr = 0;
+        slots[i].size = 0;
+        slots[i].status = SLOT_RESERVED;
+        slots[i].is_meta = 0;
+    }
+    total_slot_count = COUNT(slots);
+    /* worst-case frames that surely fit (the menu's estimates use it) */
+    valid_slot_count += crx_5k_ring_total / max_frame_size;
+    crx_5k_ring = 1;
+    return crx_5k_ring_total >= (uint32_t) max_frame_size * 2;
+}
+
 static int count_free_slots()
 {
+    if (crx_5k_ring)
+    {
+        uint64_t used=crx_5k_ring_head-crx_5k_ring_tail();
+        return (crx_5k_ring_total-MIN(used,crx_5k_ring_total))/MAX(crx_5k_ring_last_size,512);
+    }
     int free_slots = 0;
     for (int i = 0; i < total_slot_count; i++)
         if (slots[i].status == SLOT_FREE)
@@ -1292,6 +1512,8 @@ void setup_bit_depth_digital_gain(int force_off)
         bpp_d = 14;
     }
 
+    if (m6ii_5k_enabled || m6ii_5k_transition) return;
+
     if (force_off)
     {
         bpp_d = 14;
@@ -1310,6 +1532,8 @@ void setup_bit_depth_digital_gain(int force_off)
 static REQUIRES(settings_sem)
 int setup_bit_depth()
 {
+    if (m6ii_5k_enabled)
+        return OUTPUT_M6II_CRX && raw_info.bits_per_pixel==14 && m6ii_5k_source_valid();
     int requested_bpp = BPP;
 
     raw_lv_request_bpp(requested_bpp);
@@ -1334,6 +1558,7 @@ int setup_bit_depth()
 static REQUIRES(settings_sem)
 void restore_bit_depth()
 {
+    if (m6ii_5k_enabled || m6ii_5k_transition) return;
     m6ii_crx_disable_pack();
     raw_lv_request_bpp(14);
     setup_bit_depth_digital_gain(1);
@@ -1376,7 +1601,7 @@ static int setup_buffers();
 static EXCLUDES(settings_sem)
 void refresh_raw_settings(int force)
 {
-    if (!lv) return;
+    if (!lv || m6ii_5k_transition) return;
     
     if (!RAW_IS_IDLE) return;
 
@@ -1437,7 +1662,8 @@ static MENU_UPDATE_FUNC(raw_main_update)
     }
     else
     {
-        MENU_SET_VALUE("ON, %dx%d", res_x, res_y);
+        int width,height;menu_resolution(&width,&height);
+        MENU_SET_VALUE("ON, %dx%d", width, height);
         int crop_factor = calc_crop_factor();
         if (crop_factor) MENU_SET_RINFO("%s%d.%02dx", FMT_FIXEDPOINT2( crop_factor ));
     }
@@ -1470,6 +1696,18 @@ static MENU_UPDATE_FUNC(aspect_ratio_update_info)
 
 static MENU_UPDATE_FUNC(resolution_update)
 {
+    int width,height;menu_resolution(&width,&height);
+    snprintf(stream5k_resolution_label,sizeof(stream5k_resolution_label),"%dx%d",width,height);
+    entry->priv = m6ii_5k_selected ? &stream5k_choice : &resolution_index_x;
+    entry->min = 0;
+    entry->max = m6ii_5k_selected ? 0 : COUNT(resolution_presets_x)-1;
+    entry->choices = m6ii_5k_selected ? stream5k_resolution_choices : normal_resolution_choices;
+    if (m6ii_5k_selected)
+    {
+        MENU_SET_VALUE("%dx%d",width,height);
+        MENU_SET_HELP("5K Stream: %s crop at 23.976 fps. Change Aspect ratio below.",aspect_ratio_choices[aspect_ratio_index]);
+        return;
+    }
     if (!raw_video_enabled || !lv)
     {
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Enable RAW video first.");
@@ -1479,7 +1717,8 @@ static MENU_UPDATE_FUNC(resolution_update)
     
     refresh_raw_settings(1);
 
-    MENU_SET_VALUE("%dx%d", res_x, res_y);
+    menu_resolution(&width,&height);
+    MENU_SET_VALUE("%dx%d", width, height);
     int crop_factor = calc_crop_factor();
     if (crop_factor) MENU_SET_RINFO("%s%d.%02dx", FMT_FIXEDPOINT2( crop_factor ));
 
@@ -1516,6 +1755,7 @@ static MENU_UPDATE_FUNC(resolution_update)
 
 static MENU_SELECT_FUNC(resolution_change_fine_value)
 {
+    if (m6ii_5k_selected) return;
     if (!raw_video_enabled || !lv)
     {
         return;
@@ -1549,6 +1789,13 @@ static MENU_SELECT_FUNC(resolution_change_fine_value)
 
 static MENU_UPDATE_FUNC(aspect_ratio_update)
 {
+    if (m6ii_5k_selected)
+    {
+        int width,height;stream5k_resolution(&width,&height);
+        MENU_SET_VALUE("%s",aspect_ratio_choices[aspect_ratio_index]);
+        MENU_SET_HELP("5K crop: %dx%d. Maximum window: 5232x2944.",width,height);
+        return;
+    }
     if (!raw_video_enabled || !lv)
     {
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Enable RAW video first.");
@@ -1865,6 +2112,7 @@ int add_mem_suite(struct memSuite * mem_suite, int chunk_index, int max_frame_si
 static REQUIRES(settings_sem)
 void free_buffers()
 {
+    crx_5k_ring=0;
     /* invalidate current buffers */
     configured_max_frame_size = 0;
     configured_fullres_buf_size = 0;
@@ -1959,6 +2207,9 @@ int setup_buffers()
     /* discard old full-size buffers */
     fullsize_buffers[0] = fullsize_buffers[1] = 0;
 
+    if (m6ii_5k_enabled)
+        fullsize_buffers[0] = UNCACHEABLE(raw_info.buffer);
+
     if (fullres_buf_size > 20 * 1024 * 1024 - 1024 && !OUTPUT_COMPRESSION)
     {
         /* large buffers? assume single-buffering is safe for uncompressed output */
@@ -1995,6 +2246,14 @@ int setup_buffers()
         return 0;
     }
 
+    if (m6ii_5k_enabled)
+    {
+        if (!crx_5k_ring_setup(fullres_buf_size)) return 0;
+        configured_max_frame_size=max_frame_size;
+        configured_fullres_buf_size=fullres_buf_size;
+        configured_pre_recording_settings=pre_recording_settings;
+        return 1;
+    }
     /* allocate frame slots from the two memory suites */
     int chunk_index = 0;
     chunk_index = add_mem_suite(shoot_mem_suite, chunk_index, max_frame_size, fullres_buf_size);
@@ -2183,8 +2442,9 @@ void raw_lv_request_update()
 
     if (raw_video_enabled && lv && is_movie_mode())
     {
-        if (current_video_mode != video_mode)
+        if (current_video_mode != video_mode || stream5k_source_changed==1)
         {
+            if (stream5k_source_changed==1) stream5k_source_changed=2;
             video_mode = current_video_mode;
             video_mode_changed_at = get_ms_clock();
 
@@ -2198,12 +2458,17 @@ void raw_lv_request_update()
 
         if (!raw_lv_requested)
         {
+            /* A completed 5K restart may finish after the ML menu reopens.
+             * Canon's LV is already running; don't wait for another menu exit. */
+            int restoring_in_menu=stream5k_source_changed==2 && gui_menu_shown();
             if (get_ms_clock() - video_mode_changed_at < 500 ||
-                gui_state != GUISTATE_IDLE || !liveview_display_idle())
+                (!restoring_in_menu &&
+                 (gui_state != GUISTATE_IDLE || !liveview_display_idle())))
                 return;
 
             raw_video_enable();
             raw_lv_requested = 1;
+            stream5k_source_changed=0;
         }
     }
     else if (RAW_IS_IDLE)
@@ -2584,10 +2849,52 @@ void show_recording_status()
     }
 }
 
+/* Restore normal width on Disable; the chosen aspect ratio belongs to
+ * both sources and must survive every source switch. */
+static ml_cbr_action stream5k_off(const char *event,void *data)
+{
+    take_semaphore(settings_sem,0);
+    stream5k_restore_pending=1;
+    resolution_index_x=COUNT(resolution_presets_x)-1;
+    res_x_fine=0;
+    give_semaphore(settings_sem);
+    reset_movie_cropmarks();
+    return ML_CBR_STOP;
+}
+/* Reacquire the ordinary RAW channel after Canon rebuilds LiveView. */
+static ml_cbr_action stream5k_done(const char *event,void *data)
+{
+    stream5k_source_changed=1;
+    return ML_CBR_STOP;
+}
+
+static ml_cbr_action stream5k_idle(const char *event,void *data)
+{
+    int *idle=data;
+    *idle=0;
+    if (!RAW_IS_IDLE)
+    {
+        raw_recording_state=RAW_FINISHING;
+        return ML_CBR_STOP;
+    }
+    if (crx_5k_pending()) return ML_CBR_STOP;
+    take_semaphore(settings_sem,0);
+    free_buffers();
+    give_semaphore(settings_sem);
+    *idle=1;
+    return ML_CBR_STOP;
+}
+
 static REQUIRES(ShootTask) EXCLUDES(settings_sem)
 unsigned int raw_rec_polling_cbr(unsigned int unused)
 {
-    if (!compress_mq) return 0;
+    if (!compress_mq || m6ii_5k_transition) return 0;
+    /* Native focus zoom temporarily owns the source. Allocating ordinary
+     * 4K suites here only makes the 5K return free/reallocate them again. */
+    if (m6ii_5k_selected && m6ii_5k_zoom) return 0;
+    /* Native 5K teardown owns its suites until MechalessStop completes.
+     * Don't enter the generic GUI-locked cleanup on the photo guide page. */
+    if (m6ii_5k_enabled && (!lv || !is_movie_mode())) return 0;
 
     raw_lv_request_update();
 
@@ -2881,6 +3188,12 @@ int choose_next_capture_slot()
 static NO_THREAD_SAFETY_ANALYSIS    /* fixme */
 void shrink_slot(int slot_index, int new_frame_size)
 {
+    if (crx_5k_ring && slot_index>=crx_5k_ring_first)
+    {
+        slots[slot_index].payload_size=MAX(new_frame_size,0);
+        ((mlv_vidf_hdr_t *)slots[slot_index].ptr)->blockSize=slots[slot_index].size;
+        return;
+    }
     uint32_t old_int = cli();
 
     int i = slot_index;
@@ -2953,6 +3266,22 @@ void shrink_slot(int slot_index, int new_frame_size)
 static NO_THREAD_SAFETY_ANALYSIS    /* fixme */
 void free_slot(int slot_index)
 {
+    if (crx_5k_ring)
+    {
+        uint32_t old=cli();
+        if (slot_index>=crx_5k_ring_first)
+        {
+            slots[slot_index].ptr=0;slots[slot_index].size=0;
+            slots[slot_index].status=SLOT_RESERVED;
+        }
+        else
+        {
+            /* Fixed metadata/audio slots are smaller than a video frame.
+             * Keep them intact; the ordinary coalescer retires them. */
+            slots[slot_index].status=SLOT_FREE;
+        }
+        sei(old);return;
+    }
     /* this is called from both vsync and raw_rec_task */
     uint32_t old_int = cli();
 
@@ -3299,6 +3628,13 @@ static void edmac_cbr_w(void *ctx)
     edmac_copy_rectangle_adv_cleanup();
 }
 
+#define CRX_5K_READY_MESSAGE 0x40000000u
+static void crx_5k_result_ready(int ticket)
+{
+    /* One reader and eight retained results fit in the ten-entry queue. */
+    if (msg_queue_post(compress_mq,CRX_5K_READY_MESSAGE|ticket)) buffer_full=1;
+}
+
 static void compress_task()
 {
     ASSERT(compress_mq == 0);
@@ -3319,7 +3655,10 @@ static void compress_task()
             /* start recording */
 
             if (OUTPUT_M6II_CRX)
+            {
                 crx_encoder_begin(output_format == OUTPUT_M6II_14BIT_LOSSY);
+                if (crx_5k_take) crx_5k_ready=crx_5k_prepare(crx_5k_result_ready) ? 1 : -1;
+            }
 
             if (OUTPUT_COMPRESSION == 0)
             {
@@ -3339,6 +3678,7 @@ static void compress_task()
 
             if (OUTPUT_M6II_CRX)
                 crx_encoder_end();
+            if (crx_5k_take) crx_5k_ready=0;
 
             if (OUTPUT_COMPRESSION == 0)
             {
@@ -3352,18 +3692,45 @@ static void compress_task()
             continue;
         }
 
-        int slot_index = msg & 0xFFFF;
-        if (slot_index < 0)
-            continue;
-
-        int fullsize_index = msg >> 16;
+        int slot_index,fullsize_index;
+        if (crx_5k_take && (msg&CRX_5K_READY_MESSAGE))
+        {
+            int ticket=msg&0xff;
+            uint64_t captured=0;
+            uint32_t payload=crx_5k_payload(ticket,&captured);
+            int bytes=(VIDF_HDR_SIZE+((payload+3)&~3u)+8+511)&~511u;
+            slot_index=(!buffer_full && payload && bytes<max_frame_size) ? crx_5k_ring_alloc(bytes) : -1;
+            if (slot_index<0)
+            { buffer_full=1;crx_5k_discard(ticket);continue; }
+            if (frame_count<=0) {frame_count=1;mlv_rec_call_cbr(MLV_REC_EVENT_STARTED,NULL);}
+            capture_slot=slot_index;
+            slots[slot_index].frame_number=frame_count;
+            slots[slot_index].payload_size=payload;
+            slots[slot_index].status=SLOT_CAPTURING;
+            frame_add_checks(slot_index);
+            vidf_hdr.frameNumber=frame_count++-1;
+            vidf_hdr.timestamp=captured-mlv_start_timestamp;
+            vidf_hdr.cropPosX=vidf_hdr.panPosX=skip_x;
+            vidf_hdr.cropPosY=vidf_hdr.panPosY=skip_y;
+            *(mlv_vidf_hdr_t *)slots[slot_index].ptr=vidf_hdr;
+            ((mlv_vidf_hdr_t *)slots[slot_index].ptr)->blockSize=bytes;
+            writing_queue[writing_queue_tail]=slot_index;
+            INC_MOD(writing_queue_tail,COUNT(writing_queue));
+            fullsize_index=ticket;
+        }
+        else
+        {
+            slot_index=msg&0xffff;
+            fullsize_index=msg>>16;
+            if (slot_index<0) continue;
+        }
 
         /* we must receive a slot marked as "capturing in progress" */
         ASSERT(slots[slot_index].status == SLOT_CAPTURING);
         ASSERT(slots[slot_index].ptr);
 
         void* out_ptr = slots[slot_index].ptr + VIDF_HDR_SIZE;
-        void* fullSizeBuffer = fullsize_buffers[fullsize_index];
+        void* fullSizeBuffer = crx_5k_take ? raw_info.buffer : fullsize_buffers[fullsize_index];
 
         edmac_start_clock = GET_DIGIC_TIMER();
 
@@ -3377,7 +3744,12 @@ static void compress_task()
                 uint32_t crx_size = 0;
                 int crx_error;
 
-                if (raw_info.bits_per_pixel != 14u)
+                if (crx_5k_take)
+                {
+                    crx_error=crx_5k_collect(fullsize_index,out_ptr,
+                        max_frame_size-VIDF_HDR_SIZE-4,&crx_size);
+                }
+                else if (raw_info.bits_per_pixel != 14u)
                 {
                     crx_error = -17;
                 }
@@ -3608,7 +3980,7 @@ void process_frame(int next_fullsize_buffer_pos)
     /* for some reason, compression cannot be started from vsync */
     /* let's delegate it to another task */
     ASSERT(compress_mq);
-    msg_queue_post(compress_mq, capture_slot | (next_fullsize_buffer_pos << 16));
+    msg_queue_post(compress_mq,capture_slot | (next_fullsize_buffer_pos<<16));
 
     /* advance to next frame */
     frame_count++;
@@ -3729,6 +4101,7 @@ static void m6ii_hfr_capture_stop(void)
 static REQUIRES(LiveViewTask)
 unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 {
+    if (m6ii_5k_transition) return 0;
     if (!raw_video_enabled) return 0;
     if (!compress_mq) return 0;
     if (!is_movie_mode()) return 0;
@@ -3741,11 +4114,19 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     /* panning window is updated when recording, but also when not recording */
     panning_update();
 
+    if (crx_5k_take && !crx_5k_check_deadline()) buffer_full=1;
     if (!RAW_IS_RECORDING) return 0;
     if (!raw_lv_settings_still_valid()) { raw_recording_state = RAW_FINISHING; return 0; }
     if (buffer_full) return 0;
     if (m6ii_hfr_capture_active) return 0;
     
+    if (crx_5k_take)
+    {
+        int ticket=crx_5k_submit(UNCACHEABLE(raw_info.buffer),raw_info.pitch,
+            (skip_x+15)&~15,skip_y&~1,res_x,res_y,mlv_set_timestamp(NULL,mlv_start_timestamp));
+        if (ticket<0) {buffer_full=1;NotifyBox(3000,"5K encoder %d",ticket);}
+        return 0;
+    }
     /* double-buffering */
     raw_lv_redirect_edmac(fullsize_buffers[fullsize_buffer_pos % 2]);
 
@@ -4593,6 +4974,19 @@ void raw_video_rec_task(uint32_t card_index)
     int m6ii_hfr_hook_active = 0;
     int m6ii_hfr_requested = cam_m6ii && video_mode_fps_x100 > 10000;
 
+    if (m6ii_5k_transition) return;
+    if (m6ii_5k_selected && !m6ii_5k_enabled)
+    {
+        NotifyBox(4000,"5K Stream requires Canon 4K 23.98 at 1x");
+        return;
+    }
+    if (m6ii_5k_enabled && (!OUTPUT_M6II_CRX || pre_record || rec_trigger ||
+        use_h264_proxy() || card_spanning || !m6ii_5k_source_valid()))
+    {
+        NotifyBox(4000,"5K: CRX only; proxy/pre-rec/spanning off");
+        return;
+    }
+    if (card_index==0) crx_5k_take=m6ii_5k_enabled;
     written_total[card_index] = 0; /* in bytes */
     writing_time[card_index] = 0;
     idle_time[card_index] = 0;
@@ -4724,8 +5118,11 @@ void raw_video_rec_task(uint32_t card_index)
             NotifyBox(5000, "Card Full");
             goto cleanup;
         }
-        hack_liveview(0);
-        liveview_hacked = 1;
+        if (!m6ii_5k_enabled)
+        {
+            hack_liveview(0);
+            liveview_hacked = 1;
+        }
 
         if (m6ii_hfr_requested)
         {
@@ -4747,7 +5144,13 @@ void raw_video_rec_task(uint32_t card_index)
         /* signal start of recording to the compression task */
         // FIXME SJE let's not use INT_MAX as a signal with meaning,
         // it's lazy and deceptive.  We should probably use an enum instead.
+        crx_5k_ready=0;
         msg_queue_post(compress_mq, INT_MAX);
+        if (crx_5k_take)
+        {
+            while (!crx_5k_ready) msleep(1);
+            if (crx_5k_ready<0) goto cleanup;
+        }
 
         /* fake recording status, to integrate with other ml stuff (e.g. hdr video */
         set_recording_custom(CUSTOM_RECORDING_RAW);
@@ -4827,7 +5230,7 @@ void raw_video_rec_task(uint32_t card_index)
                 give_semaphore(write_queue_sem);
             if (card_index == 0)
                 m6ii_gyro_pack(0);
-            msleep(10);
+            msleep(crx_5k_take ? 1 : 10);
             continue;
         }
 
@@ -4840,7 +5243,7 @@ void raw_video_rec_task(uint32_t card_index)
         {
             if (card_spanning)
                 give_semaphore(write_queue_sem);
-            msleep(20);
+            msleep(crx_5k_take ? 1 : 20);
             continue;
         }
 
@@ -5074,7 +5477,7 @@ abort:
 
 abort_and_check_early_stop:
 
-            if (!RECORDING_H264 && card_index == 0)
+            if (!RECORDING_H264 && card_index == 0 && !crx_5k_take)
             {
                 /* faster writing speed that way */
                 PauseLiveView();
@@ -5114,8 +5517,8 @@ abort_and_check_early_stop:
         m6ii_gyro_pack(1);
     mlv_rec_call_cbr(MLV_REC_EVENT_STOPPING, NULL);
 
-    /* wait until the other tasks calm down */
-    wait_lv_frames(2);
+    /* 5K drains its owned jobs below; Canon may already have stopped vsync. */
+    if (!crx_5k_take) wait_lv_frames(2);
 
     if (card_index == 0 && m6ii_hfr_path_active)
     {
@@ -5123,12 +5526,17 @@ abort_and_check_early_stop:
         m6ii_hfr_path_active = 0;
     }
 
+    if (crx_5k_take)
+    {
+        while (crx_5k_pending()) msleep(10);
+    }
     /* signal end of recording to the compression task */
     msg_queue_post(compress_mq, INT_MIN);
+    if (crx_5k_take) while (crx_5k_ready>0) msleep(10);
 
     set_recording_custom(CUSTOM_RECORDING_NOT_RECORDING);
 
-    if (!RECORDING_H264 && card_index == 0)
+    if (!RECORDING_H264 && card_index == 0 && !crx_5k_take)
     {
         /* faster writing speed that way */
         PauseLiveView();
@@ -5243,6 +5651,13 @@ abort_and_check_early_stop:
     }
 
 cleanup:
+    if (card_index==0 && crx_5k_take && crx_5k_ready>0)
+    {
+        raw_recording_state=RAW_FINISHING;
+        while (crx_5k_pending()) msleep(10);
+        msg_queue_post(compress_mq,INT_MIN);
+        while (crx_5k_ready>0) msleep(10);
+    }
     if (card_index == 0 && m6ii_hfr_hook_active)
     {
         m6ii_hfr_capture_stop();
@@ -5302,7 +5717,8 @@ cleanup:
             printf("H.264 stopped.\n");
         }
 
-        ResumeLiveView();
+        if (!crx_5k_take) ResumeLiveView();
+        crx_5k_take=0;
         raw_recording_state = RAW_IDLE;
 
         /* Clear the MLV status overlay before returning to idle. */
@@ -5408,7 +5824,7 @@ static struct menu_entry raw_video_menu[] =
                 .max = COUNT(resolution_presets_x) - 1,
                 .select = resolution_change_fine_value,
                 .update = resolution_update,
-                .choices = RESOLUTION_CHOICES_X,
+                .choices = normal_resolution_choices,
             },
             {
                 .name = "Aspect ratio",
@@ -5572,10 +5988,10 @@ static struct menu_entry raw_video_menu[] =
 static REQUIRES(GuiMainTask)
 unsigned int raw_rec_keypress_cbr(unsigned int key)
 {
+    if (!is_movie_mode()) return 1;
+    if (m6ii_5k_transition && (key==MODULE_KEY_REC || key==MODULE_KEY_LV)) return 0;
+    if (m6ii_5k_enabled && key==MODULE_KEY_PRESS_ZOOMIN) return 0;
     if (!raw_video_enabled)
-        return 1;
-
-    if (!is_movie_mode())
         return 1;
 
     /* keys are only hooked in LiveView */
@@ -5736,6 +6152,8 @@ static int preview_dirty = 0;
 
 static int raw_rec_should_preview(void)
 {
+    /* Canon RawToYuvMLess already previews this native sensor source. */
+    if (m6ii_5k_enabled || m6ii_5k_transition) return 0;
     if (!raw_video_enabled) return 0;
     if (!is_movie_mode()) return 0;
 
@@ -5959,6 +6377,7 @@ static void m6ii_raw_preview_task(void *unused)
             cam_m6ii &&
             compress_mq &&
             m6ii_preview_yuv &&
+            !stream5k_restore_pending &&
             gui_state != GUISTATE_PLAYMENU &&
             raw_rec_should_preview() &&
             lv &&
@@ -5980,7 +6399,7 @@ static void m6ii_raw_preview_task(void *unused)
             take_semaphore(settings_sem, 0);
 
             /* Re-check state after taking the settings lock. */
-            if (raw_info.buffer &&
+            if (!m6ii_5k_enabled && !m6ii_5k_transition && !stream5k_restore_pending && raw_info.buffer &&
                 raw_info.bits_per_pixel == 14 &&
                 res_x > 0 &&
                 res_y > 0)
@@ -6321,6 +6740,11 @@ static unsigned int raw_rec_init()
 
 static unsigned int raw_rec_deinit()
 {
+    if (m6ii_5k_enabled || m6ii_5k_transition)
+    {
+        ml_notify_cbr("5k_source_stop",0);
+        while (m6ii_5k_enabled || m6ii_5k_transition) msleep(100);
+    }
     if (cam_m6ii)
         m6ii_hfr_capture_stop();
     m6ii_crx_disable_pack();
@@ -6342,6 +6766,9 @@ MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, raw_rec_polling_cbr, 0)
     MODULE_CBR(CBR_DISPLAY_FILTER, raw_rec_update_preview, 0)
     MODULE_NAMED_CBR("snd_rec_enabled", h264_proxy_snd_rec_cbr)
+    MODULE_NAMED_CBR("5k_source_idle", stream5k_idle)
+    MODULE_NAMED_CBR("5k_source_done", stream5k_done)
+    MODULE_NAMED_CBR("5k_source_off", stream5k_off)
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()

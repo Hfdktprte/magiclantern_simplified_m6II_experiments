@@ -5,6 +5,8 @@
 #include <edmac-memcpy.h>
 
 #include "crx_encoder.h"
+#include "crx_sg.h"
+static struct crx_sg crx_5k_dma;
 #include "../crx_format.h"
 
 struct crx_encode_descriptor
@@ -47,13 +49,14 @@ static struct semaphore *crx_sem;
 static volatile void *crx_handle;
 static volatile uint32_t crx_handle_count;
 
-static int crx_lossy, crx_lossy_ready;
+static int crx_lossy, crx_lossy_ready, crx_5k;
 
 void crx_encoder_begin(int lossy)
 {
     uint32_t address = MEM(ALGSMGR_POINTER);
     uint32_t i;
 
+    crx_5k = 0;
     crx_lossy = lossy != 0;
     crx_lossy_ready = 0;
     crx_manager = 0;
@@ -94,11 +97,10 @@ static int crx_buffer_valid(void *address, uint32_t size, uint32_t limit)
     int conventional_ram =
         base >= 0x1000 && base < 0x40000000 &&
         size <= 0x40000000 - base;
-    int crx_ram =
-        (raw >= 0x80000000 && raw < 0x90000000 &&
-         size <= 0x90000000 - raw) ||
-        (raw >= 0xB0000000 && raw < 0xC0000000 &&
-         size <= 0xC0000000 - raw);
+    /* AlgsMgr allocates from the entire uncached second GB (review's
+     * CRX plane buffers), including the 0x9... and 0xA... banks. */
+    int crx_ram = raw >= 0x80000000u && raw < 0xC0000000u &&
+                  size <= 0xC0000000u - raw;
     return address && size && size <= limit &&
            (conventional_ram || crx_ram);
 }
@@ -110,6 +112,35 @@ static int crx_ranges_overlap(
     uint32_t second_base = (uint32_t) CACHEABLE(second);
     return first_base < second_base + second_size &&
            second_base < first_base + first_size;
+}
+
+static void crx_copy_burst(void *dst, const void *src, uint32_t n)
+{
+#if defined(__arm__)
+    if (((uintptr_t) dst | (uintptr_t) src) & 3)
+    {
+        memcpy(dst, src, n);
+        return;
+    }
+    uint32_t blocks = n / 32;
+    uint32_t *d = dst;
+    const uint32_t *s = src;
+    if (blocks)
+    {
+        asm volatile (
+            "1:\n"
+            "ldmia %[s]!, {r3, r4, r5, r6, r7, r8, r9, r10}\n"
+            "stmia %[d]!, {r3, r4, r5, r6, r7, r8, r9, r10}\n"
+            "subs %[n], %[n], #1\n"
+            "bne 1b\n"
+            : [s] "+r" (s), [d] "+r" (d), [n] "+r" (blocks)
+            :
+            : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "memory", "cc");
+    }
+    memcpy(d, s, n % 32);
+#else
+    memcpy(dst,src,n);
+#endif
 }
 
 static int crx_copy_fragment(
@@ -167,28 +198,13 @@ enum
     CRX_COPY_OVERLAP
 };
 
-static int crx_copy_result(
-    void *handle, void *destination, uint32_t destination_size,
-    uint32_t *total_size, int *copy_status)
+static int crx_copy_packet(void *main_address,uint32_t main_size,
+    uint32_t ring_count,void **ring_addresses,uint32_t *ring_sizes,
+    void *destination,uint32_t destination_size,uint32_t *total_size,int *copy_status)
 {
-    void *main_address = 0;
-    uint32_t main_size = 0;
-    uint32_t ring_count = 0;
-    void **ring_addresses = 0;
-    uint32_t *ring_sizes = 0;
-    uint32_t capacity = 0;
-    uint32_t offset;
-    uint32_t i;
-
-    *copy_status = CRX_COPY_OK;
-    if (algsmgr_get_main_buffer(handle, &main_address, &main_size) != 0 ||
-        algsmgr_get_ring_list(
-            handle, &ring_count, &ring_addresses, &ring_sizes) != 0)
-    {
-        *copy_status = CRX_COPY_ACCESSOR_ERROR;
-        return 0;
-    }
-
+    uint32_t capacity=0,offset,i;
+    if (crx_5k) destination=UNCACHEABLE(destination);
+    *copy_status=CRX_COPY_OK;
     if (!crx_buffer_valid(main_address, main_size, destination_size) ||
         (ring_count &&
          ((uint32_t) ring_sizes <= (uint32_t) ring_addresses ||
@@ -214,16 +230,15 @@ static int crx_copy_result(
         }
     }
 
-    struct crx_layout layout;
-    if (crx_lossy)
+    struct crx_layout layout = { 0 };
+    if (crx_lossy || crx_5k)
     {
         const uint8_t *cmp1 = main_address;
         if (main_size != CRX_CMP1_SIZE || ring_count < 2 ||
             memcmp(cmp1, "\xff\x00\x00\x30", 4) || cmp1[24] != 14 ||
-            (cmp1[25] & 0xfcu) != 0x40 || cmp1[26] != 3 ||
-            crx_read32(cmp1+16) != crx_read32(cmp1+8) ||
-            crx_read32(cmp1+20) != crx_read32(cmp1+12) || !crx_buffer_valid(ring_addresses[0], ring_sizes[0], destination_size) ||
-            crx_parse_header(ring_addresses[0], ring_sizes[0], 3, &layout))
+            (cmp1[25] & 0xfcu) != 0x40 || cmp1[26] != (crx_lossy ? (crx_5k ? 0x33 : 3) : 0) ||
+            crx_packet_tiles(cmp1) != (crx_5k ? 2u : 1u) || !crx_buffer_valid(ring_addresses[0], ring_sizes[0], destination_size) ||
+            crx_parse_tiles(ring_addresses[0], ring_sizes[0], crx_lossy ? 3 : 0, crx_5k ? 2 : 1, &layout))
         { *copy_status = CRX_COPY_METADATA_ERROR; return 0; }
         uint32_t data=0;
         for (i=1; i<ring_count; i++)
@@ -240,13 +255,13 @@ static int crx_copy_result(
     {
         void *address = ring_addresses[i];
         uint32_t size = ring_sizes[i];
-        if (!address && !size) continue;
+        if (!size) continue;
         if (!crx_buffer_valid(address, size, destination_size))
         {
             *copy_status = CRX_COPY_FRAGMENT_ERROR;
             return 0;
         }
-        uint32_t output_size = crx_lossy && i == 0 ? layout.header_size : size;
+        uint32_t output_size = (crx_lossy || crx_5k) && i == 0 ? layout.header_size : size;
         if (output_size > destination_size || *total_size > destination_size - output_size)
         {
             *copy_status = CRX_COPY_TOO_LARGE;
@@ -265,7 +280,7 @@ static int crx_copy_result(
     {
         void *address = ring_addresses[i];
         uint32_t size = ring_sizes[i];
-        if (!address && !size) continue;
+        if (!size) continue;
         if (crx_ranges_overlap(destination, *total_size, address, size))
         {
             *copy_status = CRX_COPY_OVERLAP;
@@ -275,7 +290,7 @@ static int crx_copy_result(
 
     memcpy(destination, main_address, main_size);
     offset = main_size;
-    if (crx_lossy)
+    if (crx_lossy || crx_5k)
     {
         /* The on-disk header includes its alignment bytes. */
         crx_write32((uint8_t *)destination+28, layout.header_size);
@@ -285,22 +300,65 @@ static int crx_copy_result(
         offset += layout.header_size;
     }
     if (ring_count) edmac_memcpy_res_lock();
-    for (i = crx_lossy ? 1 : 0; i < ring_count; i++)
+    for (i = (crx_lossy || crx_5k) ? 1 : 0; i < ring_count;)
     {
-        void *address = ring_addresses[i];
-        uint32_t size = ring_sizes[i];
-        if (!address && !size) continue;
-        if (!crx_copy_fragment(
-                (uint8_t *) destination + offset, address, size))
+        void *dst[8],*src[8]; uint32_t bytes[8]; int n=0;
+        do
         {
-            edmac_memcpy_res_unlock();
-            *copy_status = CRX_COPY_FRAGMENT_ERROR;
-            return 0;
+            uint32_t size=ring_sizes[i]; void *address=ring_addresses[i++];
+            if (!size) continue;
+            dst[n]=(uint8_t *)destination+offset; src[n]=address; bytes[n++]=size;
+            offset+=size;
+        } while (crx_5k && n<8 && i<ring_count);
+        if (!n) continue;
+        int copied=0;
+        if (crx_5k && n)
+        {
+            do { copied=crx_sg_transfer(&crx_5k_dma,dst,src,bytes,n); }
+            while (copied==-1); /* Keep every owner pinned until completion. */
         }
-        offset += size;
+        if (crx_5k)
+        {
+            /* Review checks the uncached CPU view too. Never accept a DMA
+             * result that disagrees with its still-owned compressed source. */
+            if (copied==1)
+                for (int j=0;j<n;j++)
+                {
+                    uint32_t len=bytes[j],k=MIN(len,16u),mid=len/2;
+                    if (memcmp(dst[j],src[j],k) ||
+                        memcmp((uint8_t *)dst[j]+mid,(uint8_t *)src[j]+mid,MIN(k,len-mid)) ||
+                        memcmp((uint8_t *)dst[j]+len-k,(uint8_t *)src[j]+len-k,k))
+                    { copied=0;break; }
+                }
+            if (copied!=1)
+            {
+                /* A callback completed, or launch never happened: no DMA is
+                 * left in flight. Review's CPU burst path needs no ESub channel. */
+                for (int j=0;j<n;j++) crx_copy_burst(dst[j],src[j],bytes[j]);
+            }
+        }
+        else if (!copied)
+            for (int j=0;j<n;j++)
+                if (!crx_copy_fragment(dst[j],src[j],bytes[j]))
+                {
+                    edmac_memcpy_res_unlock();
+                    *copy_status=CRX_COPY_FRAGMENT_ERROR;return 0;
+                }
     }
     if (ring_count) edmac_memcpy_res_unlock();
     return 1;
+}
+
+static int crx_copy_result(void *handle,void *destination,uint32_t destination_size,
+                           uint32_t *total_size,int *copy_status)
+{
+    void *main_address=0,**ring_addresses=0;
+    uint32_t main_size=0,ring_count=0,*ring_sizes=0;
+    if (algsmgr_get_main_buffer(handle,&main_address,&main_size) ||
+        algsmgr_get_ring_list(handle,&ring_count,&ring_addresses,&ring_sizes))
+    { *copy_status=CRX_COPY_ACCESSOR_ERROR;return 0; }
+    return crx_copy_packet(main_address,main_size,ring_count,ring_addresses,ring_sizes,
+                           destination,destination_size,total_size,copy_status);
 }
 
 #define CRX_ENGINE_CONFIG_POINTER 0xE750u
@@ -484,4 +542,158 @@ int crx_encode_frame(
 
     return -21; /* Encoder returned the wrong dimensions twice. */
 
+}
+
+/* 5K only: one live source reader, eight owned results. Copy/free in submit
+ * order; descriptor and native handle survive callbacks and slow copies. */
+#define CRX_5K_RESULTS 8
+static struct {
+    struct crx_encode_descriptor job;
+    struct semaphore *sem;
+    void *handle;
+    uint32_t count,parts,payload;
+    uint64_t timestamp;
+    uint8_t header[52+1088];
+    void *addresses[200];
+    uint32_t sizes[200];
+    volatile int pending, rejected;
+} crx_5k_results[CRX_5K_RESULTS];
+static volatile int crx_5k_reader = -1;
+static uint32_t crx_5k_head, crx_5k_tail;
+static void (*crx_5k_ready_callback)(int);
+int crx_5k_prepare(void (*ready)(int))
+{
+    crx_5k_ready_callback=ready;
+    if (!crx_manager) return 0;
+    for (int i=0;i<CRX_5K_RESULTS;i++)
+    {
+        if (crx_5k_results[i].pending) return 0;
+        if (!crx_5k_results[i].sem)
+            crx_5k_results[i].sem=create_named_semaphore("5k_result",0);
+        if (!crx_5k_results[i].sem) return 0;
+    }
+    crx_5k_head=crx_5k_tail=0; crx_5k_reader=-1; crx_5k=1;
+    uint32_t id=crx_lossy ? 0x12 : 0;
+    crx_manager[0x138/4+id]=0; crx_mode_mask|=1u<<id;
+    return 1;
+}
+static void crx_5k_complete(void *context, void **handles, uint32_t count)
+{
+    uint32_t i=(uintptr_t)context;
+    crx_5k_results[i].handle=count==1 ? handles[0] : 0;
+    crx_5k_results[i].count=count;
+    if (count>1)
+        for (uint32_t n=0;n<count;n++) if (handles[n]) algsmgr_free_enc_buffer(handles[n],0,0);
+    /* The handle retains compressed parts, but Canon reuses the small
+     * sample-header storage. Snapshot header AND part lists before the next job. */
+    void *main=0,**parts=0;uint32_t main_size=0,n=0,*sizes=0,total=0;
+    crx_5k_results[i].parts=crx_5k_results[i].payload=0;
+    if (count==1 && handles[0] &&
+        !algsmgr_get_main_buffer(handles[0],&main,&main_size) &&
+        !algsmgr_get_ring_list(handles[0],&n,&parts,&sizes) &&
+        main_size==52 && crx_buffer_valid(main,52,52) && n>=2 && n<=200 &&
+        crx_buffer_valid(parts,n*4,800) && crx_buffer_valid(sizes,n*4,800) &&
+        sizes[0]<=1088 && crx_buffer_valid(parts[0],sizes[0],1088))
+    {
+        memcpy(crx_5k_results[i].header,main,52);
+        memcpy(crx_5k_results[i].header+52,parts[0],sizes[0]);
+        for (uint32_t k=0;k<n;k++)
+        {
+            crx_5k_results[i].addresses[k]=k ? parts[k] : crx_5k_results[i].header+52;
+            crx_5k_results[i].sizes[k]=sizes[k];
+            if (sizes[k]>UINT32_MAX-total) {total=0;break;}
+            total+=sizes[k];
+        }
+        /* Same 8-byte sample-header padding as the packet copier. */
+        if (total && total<=UINT32_MAX-59)
+        {
+            crx_5k_results[i].parts=n;
+            crx_5k_results[i].payload=52+total+((8-(sizes[0]&7))&7);
+        }
+    }
+    crx_5k_reader=-1;
+    give_semaphore(crx_5k_results[i].sem);
+    if (crx_5k_ready_callback) crx_5k_ready_callback(i+1);
+}
+int crx_5k_submit(void *source,uint32_t pitch,uint32_t x,uint32_t y,
+                  uint32_t w,uint32_t h,uint64_t timestamp)
+{
+    if (!crx_5k || !source || pitch!=9408 || (x&15) || (y&1) ||
+        !w || !h || (w&7) || (h&7) || x+w>5376 || y+h>3560) return -1;
+    if (crx_5k_reader>=0)
+    {
+        /* Another frame is arriving in the same Canon buffer. Never save a
+         * potentially overwritten result or hide the missed deadline. */
+        crx_5k_results[crx_5k_reader].rejected=1;
+        return -22;
+    }
+    if (crx_5k_tail-crx_5k_head>=CRX_5K_RESULTS) return -25;
+    uint32_t i=crx_5k_tail%CRX_5K_RESULTS;
+    struct crx_encode_descriptor *j=&crx_5k_results[i].job;
+    memset(j,0,sizeof(*j));
+    j->type=crx_lossy ? 9 : 0; j->split_path=crx_lossy ? 0 : 1;
+    j->width=w; j->height=h; j->bits_per_pixel=14;
+    j->source=(uint32_t)source+y*pitch+x*14/8; j->stride_pixels=5376;
+    crx_5k_results[i].handle=0; crx_5k_results[i].count=0;
+    crx_5k_results[i].rejected=0;
+    while (take_semaphore_now(crx_5k_results[i].sem)==0) {}
+    crx_5k_results[i].timestamp=timestamp;
+    crx_5k_results[i].pending=1; crx_5k_reader=i;
+    crx_5k_tail++;
+    if (algsmgr_start_encode(j,1,crx_5k_complete,(void *)(uintptr_t)i)&1)
+    {
+        crx_5k_tail--;
+        crx_5k_results[i].pending=0;crx_5k_reader=-1;return -3;
+    }
+    return i+1;
+}
+int crx_5k_collect(int ticket,void *dst,uint32_t capacity,uint32_t *size)
+{
+    if (size) *size=0;
+    if (!ticket || ticket>CRX_5K_RESULTS || !dst || !size ||
+        (uint32_t)(ticket-1)!=crx_5k_head%CRX_5K_RESULTS) return -1;
+    uint32_t i=ticket-1;
+    if (!crx_5k_results[i].pending) return -1;
+    /* Retain all owners if hardware is slow; the UI cannot free this source. */
+    while (take_semaphore(crx_5k_results[i].sem,1000)) {}
+    int error=0,status=0;
+    void *handle=crx_5k_results[i].handle;
+    if (crx_5k_results[i].rejected) error=-23;
+    else if (crx_5k_results[i].count!=1 || !handle) error=-5;
+    else if (!crx_5k_results[i].parts || !crx_copy_packet(
+        crx_5k_results[i].header,52,crx_5k_results[i].parts,
+        crx_5k_results[i].addresses,crx_5k_results[i].sizes,
+        dst,capacity,size,&status)) error=-6-status;
+    else if (crx_read32((uint8_t *)UNCACHEABLE(dst)+8)!=crx_5k_results[i].job.width ||
+             crx_read32((uint8_t *)UNCACHEABLE(dst)+12)!=crx_5k_results[i].job.height) error=-21;
+    if (handle) while (algsmgr_free_enc_buffer(handle,0,0)&1) msleep(10);
+    crx_5k_results[i].pending=0; crx_5k_head++;
+    if (error) *size=0;
+    return error;
+}
+int crx_5k_pending(void) { return crx_5k_head!=crx_5k_tail; }
+
+int crx_5k_check_deadline(void)
+{
+    int i=crx_5k_reader;
+    if (i<0) return 1;
+    crx_5k_results[i].rejected=1;
+    return 0;
+}
+
+uint32_t crx_5k_payload(int ticket,uint64_t *timestamp)
+{
+    if (ticket<1 || ticket>CRX_5K_RESULTS || !crx_5k_results[ticket-1].pending) return 0;
+    if (timestamp) *timestamp=crx_5k_results[ticket-1].timestamp;
+    return crx_5k_results[ticket-1].payload;
+}
+void crx_5k_discard(int ticket)
+{
+    if (ticket<1 || ticket>CRX_5K_RESULTS || (uint32_t)(ticket-1)!=crx_5k_head%CRX_5K_RESULTS) return;
+    uint32_t i=ticket-1;
+    if (!crx_5k_results[i].pending) return;
+    while (take_semaphore(crx_5k_results[i].sem,1000)) {}
+    if (crx_5k_results[i].handle)
+        while (algsmgr_free_enc_buffer(crx_5k_results[i].handle,0,0)&1) msleep(10);
+    crx_5k_results[i].pending=0;crx_5k_head++;
 }

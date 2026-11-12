@@ -34,6 +34,10 @@
 #include <config-defines.h>
 #include <boot-hack.h>
 #include <menu.h>
+#ifdef CONFIG_M6II
+#include <mem_defs.h>
+#include <m6ii-5k.h>
+#endif
 
 /**
  * Supported cameras [E] Means it's enabled
@@ -158,10 +162,26 @@ static void m6ii_star_button_action(void)
     }
 }
 
+static void m6ii_zoom_10x(void)
+{
+    clrscr();rgba_buffer_present();
+    GUI_SetLvDispSizeValue(10);
+    clrscr();rgba_buffer_present();
+}
+
 static int handle_m6ii_movie_buttons_direct(struct event *event)
 {
+    /* The worker posts this only after Canon has stopped the 5K source.
+     * Keep the Canon GUI setter on GuiMainTask, never on the source worker. */
+    if (event->param==M6II_5K_ZOOM_EVENT)
+    {
+        if (m6ii_5k_zoom==2 && !m6ii_5k_enabled && !m6ii_5k_transition && lv && is_movie_mode() && !gui_menu_shown() && movie_custom_set_x10)
+        {m6ii_5k_zoom=3;m6ii_zoom_10x();}
+        else m6ii_5k_zoom=0;
+        return 0;
+    }
     /* M6 II movie shortcuts: UP/DOWN changes ISO; SET toggles 1x/10x zoom. */
-    if (!lv || gui_menu_shown())
+    if (!lv || !is_movie_mode() || gui_menu_shown())
         return 1;
 
     if (movie_custom_star_action && is_movie_mode() && !IS_FAKE(event))
@@ -209,6 +229,12 @@ static int handle_m6ii_movie_buttons_direct(struct event *event)
 
     if (movie_custom_set_x10)
     {
+        if ((m6ii_5k_enabled || m6ii_5k_transition || m6ii_5k_zoom==1 || m6ii_5k_zoom==2) &&
+            (event->param==BGMT_PRESS_SET || event->param==BGMT_UNPRESS_SET))
+        {
+            if (event->param==BGMT_PRESS_SET && !m6ii_5k_zoom) m6ii_5k_zoom=1;
+            return 0;
+        }
         if (event->param == 0x0A)
         {
             int zoom = GUI_GetLvDispSizeValue();
@@ -219,16 +245,7 @@ static int handle_m6ii_movie_buttons_direct(struct event *event)
             }
             else
             {
-                /*
-                 * x10 owns the whole LiveView image.  Clear the complete ML
-                 * overlay before and after switching so no level/histogram
-                 * pixels survive the Canon zoom transition.
-                 */
-                clrscr();
-                rgba_buffer_present();
-                GUI_SetLvDispSizeValue(10);
-                clrscr();
-                rgba_buffer_present();
+                m6ii_zoom_10x();
             }
             return 0;
         }

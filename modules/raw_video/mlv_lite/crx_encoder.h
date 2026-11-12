@@ -13,4 +13,11 @@ int crx_encode_frame(
     void *destination, uint32_t destination_size,
     uint32_t *compressed_size);
 
+int crx_5k_prepare(void (*ready)(int));
+int crx_5k_submit(void *source,uint32_t pitch,uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint64_t timestamp);
+int crx_5k_collect(int ticket,void *dst,uint32_t capacity,uint32_t *size);
+uint32_t crx_5k_payload(int ticket,uint64_t *timestamp);
+void crx_5k_discard(int ticket);
+int crx_5k_pending(void);
+int crx_5k_check_deadline(void);
 #endif

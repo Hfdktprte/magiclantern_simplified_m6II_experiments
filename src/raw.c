@@ -20,6 +20,9 @@
 
 #include "dryos.h"
 #include "raw.h"
+#include "m6ii-5k.h"
+
+volatile int m6ii_5k_enabled, m6ii_5k_transition, m6ii_5k_selected, m6ii_5k_zoom;
 #include "property.h"
 #include "math.h"
 #include "bmp.h"
@@ -698,6 +701,10 @@ static int raw_lv_buffer_size = 0;
 /* our default LiveView buffer (which can be DEFAULT_RAW_BUFFER or allocated) */
 static void* raw_get_default_lv_buffer()
 {
+#ifdef CONFIG_M6II
+    if (m6ii_5k_enabled)
+        return m6ii_5k_source_valid() ? CACHEABLE(MEM(0xD04200A0u)) : 0;
+#endif
 #if !defined(CONFIG_EDMAC_RAW_SLURP)
     return CACHEABLE(shamem_read((uint32_t)&(raw_lv_edmac->ram_addr)));
 #else
@@ -707,6 +714,15 @@ static void* raw_get_default_lv_buffer()
 /* returns 1 on success */
 static int raw_lv_get_resolution(int* width, int* height)
 {
+#ifdef CONFIG_M6II
+    if (m6ii_5k_transition) return 0;
+    if (m6ii_5k_enabled)
+    {
+        if (!m6ii_5k_source_valid()) return 0;
+        *width = M6II_5K_WIDTH; *height = M6II_5K_HEIGHT;
+        return 1;
+    }
+#endif
 #ifdef CONFIG_EDMAC_RAW_SLURP
     /*
      * from adtg_gui.c:
@@ -1075,8 +1091,15 @@ int raw_update_params_work()
         #endif
 
         #ifdef CONFIG_M6II
-        skip_top    = 34;
-        skip_left   = 88;
+        skip_top    = m6ii_5k_enabled ? M6II_5K_CROP_TOP : 34;
+        skip_left   = m6ii_5k_enabled ? M6II_5K_CROP_LEFT : 88;
+        if (m6ii_5k_enabled)
+        {
+            skip_right = 0;
+            skip_bottom = M6II_5K_HEIGHT-M6II_5K_CROP_TOP-M6II_5K_CROP_HEIGHT;
+            raw_capture_info.binning_x = raw_capture_info.binning_y = 1;
+            raw_capture_info.skipping_x = raw_capture_info.skipping_y = 0;
+        }
         #endif
 
         dbg_printf("LV raw buffer: %x (%dx%d)\n", raw_info.buffer, width, height);
@@ -1372,6 +1395,18 @@ int raw_update_params_work()
 
     raw_info.black_level = black_mean;
 
+#ifdef CONFIG_M6II
+    static int native_white=WHITE_LEVEL,native_iso=-1;
+    if (lv && m6ii_5k_enabled)
+    {
+        if (native_iso!=lens_info.raw_iso) {native_iso=lens_info.raw_iso;native_white=WHITE_LEVEL;}
+        if (native_white==WHITE_LEVEL)
+            native_white=autodetect_white_level(12000);
+        raw_info.white_level=native_white;
+    }
+    else {native_iso=-1;native_white=WHITE_LEVEL;}
+#endif
+
     if (!lv)
     {
         /* start at Canon's white level, and autodetect from there
@@ -1555,6 +1590,12 @@ raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_
     int preview_width = raw_info.jpeg.width;
     int preview_height = raw_info.jpeg.height;
     int preview_obey_info_bars = 1;
+    if (m6ii_5k_enabled)
+    {
+        preview_skip_left = 144; preview_skip_top = 72;
+        preview_width = 5232; preview_height = 3488;
+        preview_obey_info_bars = 0;
+    }
 #else
     int preview_skip_left = skip_left + 14;
     int preview_skip_top = skip_top + 8;
@@ -2048,8 +2089,8 @@ static int autodetect_black_level(int* black_mean, int* black_stdev_x100)
 
 static int autodetect_white_level(int initial_guess)
 {
-    qprintf("[WL] initial guess: %d\n", initial_guess);
-    int white = initial_guess;
+    if (!m6ii_5k_enabled) qprintf("[WL] initial guess: %d\n", initial_guess);
+    int white = m6ii_5k_enabled ? WHITE_LEVEL : initial_guess;
 
     /* build a temporary 9-bit histogram, binning every 2^5 = 32 levels */
     /* the clipping may not be harsh (especially at long exposures)
@@ -2077,8 +2118,8 @@ static int autodetect_white_level(int initial_guess)
         for (struct raw_pixblock * p = (void*)row_crop_start; (void*)p < (void*)row_crop_end; p += 3)
         {
             /* a is red or green, b is green or blue */
-            int a = p->a;
-            int b = p->h;
+            int a = m6ii_5k_enabled ? m6ii_5k_pixel(p,0) : p->a;
+            int b = m6ii_5k_enabled ? m6ii_5k_pixel(p,7) : p->h;
             hist[a >> bin]++;
             hist[b >> bin]++;
         }
@@ -2087,22 +2128,22 @@ static int autodetect_white_level(int initial_guess)
     int acc = 0;
     for (int i = (16384 >> bin) - 1; i >= MAX(initial_guess >> bin, 5); i--)
     {
-        qprintf("[WL] %d: %d\n", i << bin, hist[i]);
+        if (!m6ii_5k_enabled) qprintf("[WL] %d: %d\n", i << bin, hist[i]);
         /* the peak should be much bigger than what's after it,
          * and at least 10 overexposed pixels */
         if (hist[i] + hist[i-1] > 10 + acc * 100)
         {
-            qprintf("[WL] peak at %d:%d (count=%d+%d above=%d left=%d,%d,%d)\n", i << bin, (i+1) << bin, hist[i-1], hist[i], acc, hist[i-2], hist[i-3], hist[i-4]);
+            if (!m6ii_5k_enabled) qprintf("[WL] peak at %d:%d (count=%d+%d above=%d left=%d,%d,%d)\n", i << bin, (i+1) << bin, hist[i-1], hist[i], acc, hist[i-2], hist[i-3], hist[i-4]);
             /* the peak should also be much bigger than what's before it */
             if (hist[i-2] + hist[i-3] + hist[i-4] < (hist[i] + hist[i-1]) / 10)
             {
-                qprintf("[WL] peak confirmed.\n");
+                if (!m6ii_5k_enabled) qprintf("[WL] peak confirmed.\n");
                 white = (i - 3) << bin;
                 break;
             }
         }
 
-        if (acc == 0 && hist[i] != 0)
+        if (!m6ii_5k_enabled && acc == 0 && hist[i] != 0)
         {
             /* if we are not going to find a peak,
              * assume the image is not overexposed */
@@ -2162,6 +2203,10 @@ static void* redirected_raw_buffer = 0;
 /* to be called from vsync hooks */
 void FAST raw_lv_redirect_edmac(void* ptr)
 {
+#ifdef CONFIG_M6II
+    /* Canon owns the single Mechaless buffer and its preview reader. */
+    if (m6ii_5k_enabled || m6ii_5k_transition) return;
+#endif
     #ifdef CONFIG_EDMAC_RAW_SLURP
     redirected_raw_buffer = (void*) CACHEABLE(ptr);
     #else
@@ -2277,6 +2322,7 @@ void edmac_raw_adjust_pitch(uint32_t channel, struct edmac_info *edmac_config)
 
 static int m6ii_raw_force_live_pitch(void)
 {
+    if (m6ii_5k_enabled || m6ii_5k_transition) return 1;
     if (!m6ii_edmac_raw_patch_installed ||
         raw_info.bits_per_pixel >= 14 ||
         raw_info.width <= 0)
@@ -2902,6 +2948,13 @@ void raw_lv_release()
 
 void raw_lv_request_bpp(int bpp)
 {
+#ifdef CONFIG_M6II
+    if (m6ii_5k_enabled || m6ii_5k_transition)
+    {
+        raw_info.bits_per_pixel=14;
+        return;
+    }
+#endif
     take_semaphore(raw_sem, 0);
 
     #if defined(CONFIG_DIGIC_45)

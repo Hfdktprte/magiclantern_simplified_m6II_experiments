@@ -226,8 +226,8 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
                             uint32_t width, uint32_t height)
 {
     uint32_t actual_length, decoded_length, status;
-    uint32_t source_length, source_offset = 0, levels = 0;
-    struct crx_layout layout;
+    uint32_t source_length, source_offset = 0, levels = 0, tiles = 1;
+    struct crx_layout layout = { 0 };
     uint8_t *scratch = 0;
     const uint8_t *decode_source;
     const uint8_t *source = (const uint8_t *) compressed;
@@ -256,8 +256,11 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
             return -31; /* CMP1/RAWI dimensions differ. */
         if (source[24] != 14u)
             return -32; /* Unsupported precision. */
-        if (source[26] != 0 && source[26] != 3) return -35;
-        levels = source[26];
+        /* Preserve native full C-RAW's encType=3, levels=3 (0x33). */
+        if (source[26] != 0 && source[26] != 3 && source[26] != 0x33) return -35;
+        levels = source[26]&15;
+        tiles = crx_packet_tiles(source);
+        if (!tiles) return -35;
         cmp1_from_frame = source;
         source_offset = CMP1_LENGTH;
     }
@@ -265,11 +268,10 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
     source_length = compressed_size - source_offset;
     {
         int validation;
-        if (levels)
+        if (levels || tiles>1)
         {
-            if ((cmp1_from_frame[25] & 0xfcu) != 0x40 ||
-                be32(cmp1_from_frame+16) != width || be32(cmp1_from_frame+20) != height) return -35;
-            validation = crx_parse_header(source+source_offset, source_length, levels, &layout);
+            if ((cmp1_from_frame[25] & 0xfcu) != 0x40) return -35;
+            validation = crx_parse_tiles(source+source_offset, source_length, levels, tiles, &layout);
             if (validation || layout.header_size > source_length ||
                 layout.data_size > source_length-layout.header_size ||
                 source_length-layout.header_size-layout.data_size > 515u ||
@@ -295,7 +297,7 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
         crx_cmp1(cmp1, width, height);
 
     decode_source = source+source_offset;
-    if (levels)
+    if (levels || tiles>1)
     {
         uint32_t capacity = actual_length + (CRX_MAX_SUBBANDS-1)*127u + 127u;
         scratch = fio_malloc(capacity);

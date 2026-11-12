@@ -936,6 +936,8 @@ int fps_get_current_x1000()
         return 0;
 
 #if defined(CONFIG_M6II)
+    extern volatile int m6ii_5k_enabled;
+    if (m6ii_5k_enabled) return 23976;
     /*
      * FHD29.97 and FHD59.94 expose the same A/B timer values on M6II.
      * These registers cannot identify Canon's selected movie cadence.

@@ -7,6 +7,7 @@
 #include "lens.h"
 #include "math.h"
 #include "raw.h"
+#include "m6ii-5k.h"
 #include "menu.h"
 
 #include "imgconv.h"
@@ -75,6 +76,7 @@ static void hist_build_r2ev_cache()
 #ifdef CONFIG_M6II
 /* Smooth adjacent bins for display; clipping still uses unsmoothed RAW bins. */
 static uint32_t m6ii_hist_smooth[HIST_WIDTH];
+static uint32_t m6ii_raw_clipped[3];
 
 static void m6ii_hist_prepare_smooth_display(void)
 {
@@ -83,7 +85,7 @@ static void m6ii_hist_prepare_smooth_display(void)
         uint32_t l = histogram.hist[i > 0 ? i - 1 : 0];
         uint32_t c = histogram.hist[i];
         uint32_t r = histogram.hist[i < HIST_WIDTH - 1 ? i + 1 : HIST_WIDTH - 1];
-        m6ii_hist_smooth[i] = (l + 2 * c + r) / 4;
+        m6ii_hist_smooth[i] = i==HIST_WIDTH-1 ? c : (l + 2 * c + r) / 4;
     }
 }
 #endif
@@ -109,6 +111,8 @@ static inline uint16_t m6ii_raw_hist_get_pixel(int x, int y)
         return 0;
 
     const uint8_t *row = (const uint8_t *)raw_info.buffer + y * raw_info.pitch;
+    if (m6ii_5k_transition) return 0;
+    if (m6ii_5k_enabled) return m6ii_5k_pixel(row,x);
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -149,6 +153,7 @@ void FAST hist_build_raw()
     if (bpp != 10 && bpp != 12 && bpp != 14)
         return;
 
+    memset(m6ii_raw_clipped,0,sizeof(m6ii_raw_clipped));
     int to_14bit = 14 - bpp;
     int roi_x, roi_y, roi_w, roi_h;
     int roi_active = mlv_lite_raw_histogram_region(&roi_x, &roi_y, &roi_w, &roi_h);
@@ -197,6 +202,9 @@ void FAST hist_build_raw()
             g2 <<= to_14bit;
             b <<= to_14bit;
 
+            unsigned clipped=m6ii_raw_clipping_bits(r,g1,g2,b,raw_info.white_level);
+            for (int channel=0;channel<3;channel++)
+                m6ii_raw_clipped[channel] += (clipped>>channel)&1;
             int g = (g1 + g2) >> 1;
 
             if (r == 0 || g == 0 || b == 0)
@@ -469,11 +477,11 @@ void hist_draw_image(
             int yw = y_origin + 12;
 
             /* abcdefgh slim style: three fixed-size solid dots, no labels. */
-            if (histogram.hist_r[i] > thr)
+            if (m6ii_raw_clipped[0] >= thr)
                 fill_circle(x_origin + HIST_WIDTH/2 - 25, yw, 5, COLOR_RED);
-            if (histogram.hist_g[i] > thr)
+            if (m6ii_raw_clipped[1] >= thr)
                 fill_circle(x_origin + HIST_WIDTH/2,      yw, 5, COLOR_GREEN2);
-            if (histogram.hist_b[i] > thr)
+            if (m6ii_raw_clipped[2] >= thr)
                 fill_circle(x_origin + HIST_WIDTH/2 + 25, yw, 5, COLOR_CYAN);
         }
         else

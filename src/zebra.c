@@ -36,6 +36,7 @@
 #include "math.h"
 #include "beep.h"
 #include "raw.h"
+#include "m6ii-5k.h"
 #include "shoot.h"
 #include "focus.h"
 #include "lvinfo.h"
@@ -173,6 +174,15 @@ static CONFIG_INT("video.hide_overlays", hide_overlays, 0);
 static CONFIG_INT("video.recording_overlay_mode", recording_overlay_mode, 0);
 static int(*mlv_lite_raw_recording_state)(void) = MODULE_FUNCTION(mlv_lite_raw_recording_state);
 static int(*mlv_lite_raw_border_no_outline)(void) = MODULE_FUNCTION(mlv_lite_raw_border_no_outline);
+#endif
+
+#ifdef CONFIG_M6II
+static int m6ii_raw_clipping_allowed(void)
+{
+    int state=mlv_lite_raw_recording_state();
+    if (m6ii_5k_transition) return 0;
+    return (NOT_RECORDING && state==0) || (m6ii_5k_enabled && state==2);
+}
 #endif
 
 int hide_overlays_while_recording()
@@ -723,6 +733,8 @@ static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
         return 0;
 
     const uint8_t *row = (const uint8_t *) raw_info.buffer + y * raw_info.pitch;
+    if (m6ii_5k_transition) return 0;
+    if (m6ii_5k_enabled) return m6ii_5k_pixel(row,x);
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -754,10 +766,9 @@ static inline int m6ii_raw_zebra_block_clipped(int x, int y, int white)
     if (x < 0 || y < 0 || x + 1 >= raw_info.width || y + 1 >= raw_info.height)
         return 0;
 
-    return m6ii_raw_zebra_get_pixel(x, y) >= white ||
-           m6ii_raw_zebra_get_pixel(x + 1, y) >= white ||
-           m6ii_raw_zebra_get_pixel(x, y + 1) >= white ||
-           m6ii_raw_zebra_get_pixel(x + 1, y + 1) >= white;
+    return m6ii_raw_clipping_bits(m6ii_raw_zebra_get_pixel(x,y),
+        m6ii_raw_zebra_get_pixel(x+1,y),m6ii_raw_zebra_get_pixel(x,y+1),
+        m6ii_raw_zebra_get_pixel(x+1,y+1),white)!=0;
 }
 
 static inline void m6ii_raw_zebra_write4(
@@ -782,8 +793,7 @@ static inline void m6ii_raw_zebra_write1(
 
 static void FAST draw_zebras_raw_lv_m6ii()
 {
-    if (!zebra_draw || RECORDING ||
-        mlv_lite_raw_recording_state() != 0 || !raw_update_params())
+    if (!zebra_draw || !m6ii_raw_clipping_allowed() || !raw_update_params())
         return;
 
     int bpp = raw_info.bits_per_pixel;
@@ -1411,8 +1421,7 @@ static void draw_zebras( int Z )
     uint8_t * const bvram = bmp_vram_real();
 
     #ifdef CONFIG_M6II
-    int mlv_busy = mlv_lite_raw_recording_state() != 0;
-    int zd = Z && zebra_draw && (lv || PLAY_OR_QR_MODE) && NOT_RECORDING && !mlv_busy;
+    int zd = Z && zebra_draw && (lv || PLAY_OR_QR_MODE) && m6ii_raw_clipping_allowed();
     #else
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     #endif
@@ -4099,19 +4108,23 @@ BMP_LOCK(
 #endif
 
 #ifdef CONFIG_M6II
+static int m6ii_hist_last_x=-1,m6ii_hist_last_y,m6ii_hist_last_h;
+static void m6ii_histogram_position(int *x,int *y)
+{
+    *x=os.x_max-HIST_WIDTH-5;
+    *y=MAX(os.y0+1,get_ml_bottombar_pos()-hist_height-2);
+}
 static void m6ii_clear_raw_histogram_overlay(void)
 {
 #ifdef FEATURE_HISTOGRAM
     if (!hist_draw)
         return;
 
-    int hist_bottom_limit = get_ml_bottombar_pos();
-    int hist_y = MAX(os.y0 + 1, hist_bottom_limit - hist_height - 2);
-    int hist_x = os.x_max - HIST_WIDTH - 5;
-
-    bmp_fill(COLOR_EMPTY,
-             hist_x - 2, hist_y - 2,
-             HIST_WIDTH + 4, hist_height + 4);
+    int x,y;m6ii_histogram_position(&x,&y);
+    if (m6ii_hist_last_x>=0) {x=m6ii_hist_last_x;y=m6ii_hist_last_y;}
+    bmp_fill(COLOR_EMPTY,x-2,y-2,HIST_WIDTH+4,
+             (m6ii_hist_last_x>=0 ? m6ii_hist_last_h : hist_height)+4);
+    m6ii_hist_last_x=-1;
 #endif
 }
 #endif
@@ -4169,11 +4182,15 @@ void draw_histogram_and_waveform(int allow_play)
         else
         #endif
 #ifdef CONFIG_M6II
-        if (lv && histogram.is_raw)
+        if (lv)
         {
-            int hist_bottom_limit = get_ml_bottombar_pos();
-            int hist_y = MAX(os.y0 + 1, hist_bottom_limit - hist_height - 2);
-            BMP_LOCK( hist_draw_image(os.x_max - HIST_WIDTH - 5, hist_y); )
+            int x,y;m6ii_histogram_position(&x,&y);
+            BMP_LOCK(
+                if (m6ii_hist_last_x>=0 && (x!=m6ii_hist_last_x || y!=m6ii_hist_last_y || hist_height!=m6ii_hist_last_h))
+                    bmp_fill(COLOR_EMPTY,m6ii_hist_last_x-2,m6ii_hist_last_y-2,HIST_WIDTH+4,m6ii_hist_last_h+4);
+                hist_draw_image(x,y);
+                m6ii_hist_last_x=x;m6ii_hist_last_y=y;m6ii_hist_last_h=hist_height;
+            )
         }
         else
 #endif
@@ -4545,8 +4562,7 @@ livev_hipriority_task( void* unused )
         }
 
         #ifdef CONFIG_M6II
-        int zd = zebra_draw && (lv || PLAY_OR_QR_MODE) && NOT_RECORDING &&
-                 mlv_lite_raw_recording_state() == 0;
+        int zd = zebra_draw && (lv || PLAY_OR_QR_MODE) && m6ii_raw_clipping_allowed();
         #else
         int zd = zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras (should match the one from draw_zebra_and_focus)
         #endif
@@ -4623,6 +4639,12 @@ livev_hipriority_task( void* unused )
                 zoom_overlay_triggered_by_focus_ring_countdown = 0;
                 crop_set_dirty(10);
                 msleep(500);
+                #ifdef CONFIG_M6II
+                /* Canon zoom clears these bars. Redraw on overlay resume,
+                 * instead of waiting for the 100-iteration idle refresh. */
+                lens_display_set_dirty();
+                BMP_LOCK( if (lv && zebra_should_run()) update_lens_display(1,1); )
+                #endif
             }
             if (!zebra_should_run())
             {
@@ -4641,8 +4663,7 @@ livev_hipriority_task( void* unused )
         int raw_needed = 0;
 
         #ifdef CONFIG_M6II
-        if (lv && lv_dispsize == 1 && NOT_RECORDING &&
-            mlv_lite_raw_recording_state() == 0)
+        if (lv && lv_dispsize == 1 && m6ii_raw_clipping_allowed())
         {
             #if defined(FEATURE_RAW_ZEBRAS)
             if (zebra_draw)
