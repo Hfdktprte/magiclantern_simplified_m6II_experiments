@@ -200,10 +200,12 @@ static CONFIG_INT("raw.output_format", output_format, 3);
 #define OUTPUT_10BIT_UNCOMPRESSED 2
 #define OUTPUT_14BIT_LOSSLESS 3
 #define OUTPUT_12BIT_LOSSLESS 4
+/* M6II previously exposed only 0..3; its new fifth choice uses Canon C-RAW. */
+#define OUTPUT_M6II_14BIT_LOSSY 4
 #define OUTPUT_AUTO_BIT_LOSSLESS 5
 #define OUTPUT_COMPRESSION (output_format>2)
 #define OUTPUT_M6II_CRX \
-    (cam_m6ii && output_format == OUTPUT_14BIT_LOSSLESS)
+    (cam_m6ii && (output_format == OUTPUT_14BIT_LOSSLESS || output_format == OUTPUT_M6II_14BIT_LOSSY))
 #define M6II_CRX_PACK_CONTROL    0xD0422224u
 #define M6II_CRX_PHOTO_PACK_MODE 0xC0000021u
 
@@ -237,7 +239,7 @@ static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 
 static int bpp_digital_gain()
 {
-    if (output_format <= OUTPUT_14BIT_LOSSLESS)
+    if (output_format <= OUTPUT_14BIT_LOSSLESS || OUTPUT_M6II_CRX)
     {
         return 14;
     }
@@ -291,7 +293,7 @@ static int bpp_digital_gain()
 
 static int raw_digital_gain_ok()
 {
-    if (output_format > OUTPUT_14BIT_LOSSLESS)
+    if (output_format > OUTPUT_14BIT_LOSSLESS && !OUTPUT_M6II_CRX)
     {
         /* fixme: not working in modes with higher resolution */
         /* the numbers here are an upper bound that should cover all models */
@@ -1592,7 +1594,7 @@ static MENU_UPDATE_FUNC(output_format_update)
             break;
     }
 
-    if (output_format > OUTPUT_14BIT_LOSSLESS)
+    if (output_format > OUTPUT_14BIT_LOSSLESS && !OUTPUT_M6II_CRX)
     {
         MENU_SET_VALUE("%d-bit lossless", BPP_D);
 
@@ -3317,7 +3319,7 @@ static void compress_task()
             /* start recording */
 
             if (OUTPUT_M6II_CRX)
-                crx_encoder_begin();
+                crx_encoder_begin(output_format == OUTPUT_M6II_14BIT_LOSSY);
 
             if (OUTPUT_COMPRESSION == 0)
             {
@@ -6242,11 +6244,15 @@ static unsigned int raw_rec_init()
 
     else if (cam_m6ii)
     {
-        raw_video_menu->children[2].max = OUTPUT_14BIT_LOSSLESS;
+        static const char *formats[] = {
+            "14-bit", "12-bit", "10-bit", "14-bit lossless", "14-bit lossy"
+        };
+        raw_video_menu->children[2].choices = formats;
+        raw_video_menu->children[2].max = OUTPUT_M6II_14BIT_LOSSY;
         raw_video_menu->children[2].help2 =
             "14-bit, 12-bit and 10-bit uncompressed.\n"
-            "14-bit lossless uses Canon hardware CRX.";
-        if (output_format > OUTPUT_14BIT_LOSSLESS)
+            "14-bit lossless CRX or lossy C-RAW; both retain 14-bit RAW input.";
+        if (output_format > OUTPUT_M6II_14BIT_LOSSY)
             output_format = OUTPUT_14BIT_NATIVE;
     }
 

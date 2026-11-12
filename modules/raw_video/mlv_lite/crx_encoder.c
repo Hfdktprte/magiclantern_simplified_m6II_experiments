@@ -5,6 +5,7 @@
 #include <edmac-memcpy.h>
 
 #include "crx_encoder.h"
+#include "../crx_format.h"
 
 struct crx_encode_descriptor
 {
@@ -46,11 +47,15 @@ static struct semaphore *crx_sem;
 static volatile void *crx_handle;
 static volatile uint32_t crx_handle_count;
 
-void crx_encoder_begin(void)
+static int crx_lossy, crx_lossy_ready;
+
+void crx_encoder_begin(int lossy)
 {
     uint32_t address = MEM(ALGSMGR_POINTER);
     uint32_t i;
 
+    crx_lossy = lossy != 0;
+    crx_lossy_ready = 0;
     crx_manager = 0;
     crx_mode_mask = 0;
     if (address < 0x00010000u || address > 0x7ffffc00u || (address & 3u))
@@ -209,6 +214,27 @@ static int crx_copy_result(
         }
     }
 
+    struct crx_layout layout;
+    if (crx_lossy)
+    {
+        const uint8_t *cmp1 = main_address;
+        if (main_size != CRX_CMP1_SIZE || ring_count < 2 ||
+            memcmp(cmp1, "\xff\x00\x00\x30", 4) || cmp1[24] != 14 ||
+            (cmp1[25] & 0xfcu) != 0x40 || cmp1[26] != 3 ||
+            crx_read32(cmp1+16) != crx_read32(cmp1+8) ||
+            crx_read32(cmp1+20) != crx_read32(cmp1+12) || !crx_buffer_valid(ring_addresses[0], ring_sizes[0], destination_size) ||
+            crx_parse_header(ring_addresses[0], ring_sizes[0], 3, &layout))
+        { *copy_status = CRX_COPY_METADATA_ERROR; return 0; }
+        uint32_t data=0;
+        for (i=1; i<ring_count; i++)
+        {
+            if (ring_sizes[i]>UINT32_MAX-data)
+            { *copy_status=CRX_COPY_TOO_LARGE; return 0; }
+            data+=ring_sizes[i];
+        }
+        if (data!=layout.data_size)
+        { *copy_status=CRX_COPY_METADATA_ERROR; return 0; }
+    }
     *total_size = main_size;
     for (i = 0; i < ring_count; i++)
     {
@@ -220,12 +246,13 @@ static int crx_copy_result(
             *copy_status = CRX_COPY_FRAGMENT_ERROR;
             return 0;
         }
-        if (*total_size > destination_size - size)
+        uint32_t output_size = crx_lossy && i == 0 ? layout.header_size : size;
+        if (output_size > destination_size || *total_size > destination_size - output_size)
         {
             *copy_status = CRX_COPY_TOO_LARGE;
             return 0;
         }
-        *total_size += size;
+        *total_size += output_size;
     }
 
     if (crx_ranges_overlap(
@@ -248,8 +275,17 @@ static int crx_copy_result(
 
     memcpy(destination, main_address, main_size);
     offset = main_size;
+    if (crx_lossy)
+    {
+        /* The on-disk header includes its alignment bytes. */
+        crx_write32((uint8_t *)destination+28, layout.header_size);
+        uint32_t n = MIN(ring_sizes[0], layout.header_size);
+        memcpy((uint8_t *)destination+offset, ring_addresses[0], n);
+        memset((uint8_t *)destination+offset+n, 0, layout.header_size-n);
+        offset += layout.header_size;
+    }
     if (ring_count) edmac_memcpy_res_lock();
-    for (i = 0; i < ring_count; i++)
+    for (i = crx_lossy ? 1 : 0; i < ring_count; i++)
     {
         void *address = ring_addresses[i];
         uint32_t size = ring_sizes[i];
@@ -363,11 +399,30 @@ int crx_encode_frame(
     descriptor.source = (uint32_t)source + crop_y * source_pitch +
                         crop_x * 14u / 8u;
     descriptor.stride_pixels = source_pitch * 8u / 14u;
-    descriptor.unused[0] = 0x001d52c0u;
-    descriptor.unused[1] = 0xe0109595u;
-    descriptor.unused[3] = 0xe0964910u;
-    descriptor.unused[4] = 0xe0964910u;
-    descriptor.unused[5] = 0xffffffffu;
+    if (crx_lossy)
+    {
+        if (((uint32_t)source & 3u) || (source_pitch & 3u)) return -1;
+        uint32_t aligned_x = crop_x & ~15u;
+        descriptor.type = 3;
+        descriptor.split_path = 1;
+        descriptor.offset_x = crop_x - aligned_x;
+        descriptor.source = (uint32_t)source + crop_y * source_pitch + aligned_x * 14u / 8u;
+        if (!crx_manager) return -2;
+        if (!crx_lossy_ready)
+        {
+            crx_manager[0x138u/4u+3] = 0;
+            crx_mode_mask |= 1u<<3;
+            crx_lossy_ready = 1;
+        }
+    }
+    else
+    {
+        descriptor.unused[0] = 0x001d52c0u;
+        descriptor.unused[1] = 0xe0109595u;
+        descriptor.unused[3] = 0xe0964910u;
+        descriptor.unused[4] = 0xe0964910u;
+        descriptor.unused[5] = 0xffffffffu;
+    }
 
     /*
      * Canon can retain the previous compression geometry across RAW mode
@@ -378,7 +433,7 @@ int crx_encode_frame(
     for (int attempt = 0; attempt < 2; attempt++)
     {
         memset(&geometry, 0, sizeof(geometry));
-        if (!crx_set_engine_geometry(width, height, &geometry)) return -20;
+        if (!crx_lossy && !crx_set_engine_geometry(width, height, &geometry)) return -20;
 
         crx_handle = 0;
         crx_handle_count = 0;
