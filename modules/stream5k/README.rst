@@ -2,7 +2,7 @@
 ========
 
 Native M6II 1.1.1 1:1 movie source, using Canon MechalessStart/Stop.
-Movie -> 5K Stream: Enable/Disable. Requires Canon 4K 23.98, 1x LiveView
+Movie -> 5K mode: Enable/Disable. Requires Canon 4K 23.98, 1x LiveView
 and mlv_lite. RAW video uses a 5232x2944 maximum window, excluding Canon's 144 optical-black
 columns. All normal aspect-ratio options are available: wider ratios reduce
 height and taller ratios reduce width. Dimensions are aligned for CRX.

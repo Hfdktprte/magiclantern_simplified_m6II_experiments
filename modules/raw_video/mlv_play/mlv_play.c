@@ -156,8 +156,8 @@ typedef struct
     uint16_t bitDepth;
     uint16_t blackLevel;
     uint16_t whiteLevel;
-    /* M6 II CRX uses LSB-first packed 14-bit Bayer data. */
-    uint8_t native_crx14;
+    /* M6 II CRX uses LSB-first packed Bayer data. */
+    uint8_t native_crx;
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -1652,17 +1652,18 @@ static uint16_t m6ii_mlv_play_get_pixel(const uint8_t *src, int pitch, int x, in
 {
     const uint8_t *row = src + y * pitch;
 
-    /* Native CRX: extract one little-bit-endian 14-bit sample. */
-    if (bpp == -14)
+    /* Native CRX: extract one little-bit-endian sample at its recorded depth. */
+    if (bpp == -14 || bpp == -12)
     {
-        uint32_t bit = (uint32_t)x * 14u;
+        uint32_t bits = -bpp;
+        uint32_t bit = (uint32_t)x * bits;
         uint32_t pos = bit >> 3;
         uint32_t shift = bit & 7u;
         uint32_t value = (uint32_t)row[pos] |
                          ((uint32_t)row[pos + 1] << 8);
-        if (shift > 2u)
+        if (shift + bits > 16u)
             value |= (uint32_t)row[pos + 2] << 16;
-        return (value >> shift) & 0x3fffu;
+        return (value >> shift) & ((1u<<bits)-1);
     }
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
@@ -1755,7 +1756,7 @@ static void m6ii_mlv_play_render_frame(frame_buf_t *buffer)
         return;
 
     int pitch = buffer->xRes * bpp / 8;
-    int pixel_bpp = buffer->native_crx14 ? -14 : bpp;
+    int pixel_bpp = buffer->native_crx ? -bpp : bpp;
 
     static uint8_t gamma_rb[1024];
     static uint8_t gamma_g[1024];
@@ -2577,7 +2578,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
-            buffer->native_crx14 = is_crx ? 1 : 0;
+            buffer->native_crx = is_crx ? 1 : 0;
 
             if (is_crx)
             {
@@ -2589,7 +2590,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 int crx_result = m6ii_crx_decompress_raw(
                     read_buffer, read_size,
                     buffer->frameBufferAligned, buffer->frameSize,
-                    rawi_block.xRes, rawi_block.yRes);
+                    rawi_block.xRes, rawi_block.yRes, buffer->bitDepth);
 
                 if (crx_result)
                 {
@@ -2914,7 +2915,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         buffer->bitDepth = 14;
         buffer->blackLevel = raw_info.black_level;
         buffer->whiteLevel = raw_info.white_level;
-        buffer->native_crx14 = 0;
+        buffer->native_crx = 0;
         
         if (mlv_play_exact_fps)
         {
@@ -3241,7 +3242,7 @@ static void mlv_play_enter_playback()
         {
             buffer->frameSize = 0;
             buffer->frameBuffer = NULL;
-            buffer->native_crx14 = 0;
+            buffer->native_crx = 0;
             
             msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
         }

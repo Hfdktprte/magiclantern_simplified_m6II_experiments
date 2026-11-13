@@ -199,7 +199,7 @@ PROP_HANDLER(PROP_LV_ACTION)
 static int recorder_idle(void)
 {
     int idle=-1;ml_notify_cbr("5k_source_idle",&idle);
-    if (idle<0) {fault=1;NotifyBox(3000,"Load mlv_lite for 5K Stream");}
+    if (idle<0) {fault=1;NotifyBox(3000,"Load mlv_lite for 5K mode");}
     return idle>0;
 }
 static void stream_task(void *unused)
@@ -327,10 +327,10 @@ static MENU_UPDATE_FUNC(update_stream)
     MENU_SET_VALUE(requested ? "Enable" : "Disable");
 }
 static struct menu_entry menu[]={{
-    .name="5K Stream", .priv=&requested, .max=1,
+    .name="5K mode", .priv=&requested, .max=1,
     .select=select_stream, .update=update_stream,
     .help="1:1 RAW sensor stream, up to 5232x2944 at 23.980 fps.",
-    .help2="2.22x crop. Use 14-bit lossy mode."
+    .help2="2.15x crop."
 }};
 static unsigned int init(void)
 {

@@ -50,12 +50,14 @@ static volatile void *crx_handle;
 static volatile uint32_t crx_handle_count;
 
 static int crx_lossy, crx_lossy_ready, crx_5k;
+static uint32_t crx_bits=14;
 
-void crx_encoder_begin(int lossy)
+void crx_encoder_begin(int lossy, int bits)
 {
     uint32_t address = MEM(ALGSMGR_POINTER);
     uint32_t i;
 
+    crx_bits = bits;
     crx_5k = 0;
     crx_lossy = lossy != 0;
     crx_lossy_ready = 0;
@@ -66,6 +68,8 @@ void crx_encoder_begin(int lossy)
     crx_manager = (volatile uint32_t *)address;
     for (i = 0; i < ALGSMGR_MODE_COUNT; i++)
         crx_mode_flags[i] = crx_manager[0x138u / 4u + i];
+    /* A prior 14-bit take must not leave a cached 14-bit encoder profile. */
+    if (crx_bits==12) {crx_manager[0x138u/4u]=0;crx_mode_mask|=1u;}
 }
 
 static void crx_encoder_capture_mode(void)
@@ -235,7 +239,7 @@ static int crx_copy_packet(void *main_address,uint32_t main_size,
     {
         const uint8_t *cmp1 = main_address;
         if (main_size != CRX_CMP1_SIZE || ring_count < 2 ||
-            memcmp(cmp1, "\xff\x00\x00\x30", 4) || cmp1[24] != 14 ||
+            memcmp(cmp1, "\xff\x00\x00\x30", 4) || cmp1[24] != crx_bits ||
             (cmp1[25] & 0xfcu) != 0x40 || cmp1[26] != (crx_lossy ? (crx_5k ? 0x33 : 3) : 0) ||
             crx_packet_tiles(cmp1) != (crx_5k ? 2u : 1u) || !crx_buffer_valid(ring_addresses[0], ring_sizes[0], destination_size) ||
             crx_parse_tiles(ring_addresses[0], ring_sizes[0], crx_lossy ? 3 : 0, crx_5k ? 2 : 1, &layout))
@@ -439,8 +443,10 @@ int crx_encode_frame(
     if (!source || !destination || !compressed_size ||
         !source_width || !source_height || !width || !height ||
         (source_width & 7u) || (width & 7u) || (crop_x & 7u) ||
-        (source_pitch * 8u) % 14u ||
-        source_pitch < source_width * 14u / 8u ||
+        (crx_bits!=12 && crx_bits!=14) ||
+        (crx_lossy && crx_bits!=14) ||
+        (source_pitch * 8u) % crx_bits ||
+        source_pitch < source_width * crx_bits / 8u ||
         crop_x + width > source_width || crop_y + height > source_height ||
         destination_size < 512u)
         return -1;
@@ -453,10 +459,10 @@ int crx_encode_frame(
     memset(&descriptor, 0, sizeof(descriptor));
     descriptor.width = width;
     descriptor.height = height;
-    descriptor.bits_per_pixel = 14;
+    descriptor.bits_per_pixel = crx_bits;
     descriptor.source = (uint32_t)source + crop_y * source_pitch +
-                        crop_x * 14u / 8u;
-    descriptor.stride_pixels = source_pitch * 8u / 14u;
+                        crop_x * crx_bits / 8u;
+    descriptor.stride_pixels = source_pitch * 8u / crx_bits;
     if (crx_lossy)
     {
         if (((uint32_t)source & 3u) || (source_pitch & 3u)) return -1;
@@ -464,7 +470,7 @@ int crx_encode_frame(
         descriptor.type = 3;
         descriptor.split_path = 1;
         descriptor.offset_x = crop_x - aligned_x;
-        descriptor.source = (uint32_t)source + crop_y * source_pitch + aligned_x * 14u / 8u;
+        descriptor.source = (uint32_t)source + crop_y * source_pitch + aligned_x * crx_bits / 8u;
         if (!crx_manager) return -2;
         if (!crx_lossy_ready)
         {
@@ -518,6 +524,7 @@ int crx_encode_frame(
             return -6 - copy_status;
         }
         int dimensions_match = total_size >= 52u &&
+            ((uint8_t *)destination)[24] == crx_bits &&
             ((uint8_t *)destination)[0] == 0xffu &&
             ((uint8_t *)destination)[2] == 0x00u &&
             ((uint8_t *)destination)[3] == 0x30u &&
@@ -618,7 +625,7 @@ static void crx_5k_complete(void *context, void **handles, uint32_t count)
 int crx_5k_submit(void *source,uint32_t pitch,uint32_t x,uint32_t y,
                   uint32_t w,uint32_t h,uint64_t timestamp)
 {
-    if (!crx_5k || !source || pitch!=9408 || (x&15) || (y&1) ||
+    if (!crx_5k || !source || pitch!=5376*crx_bits/8 || (x&15) || (y&1) ||
         !w || !h || (w&7) || (h&7) || x+w>5376 || y+h>3560) return -1;
     if (crx_5k_reader>=0)
     {
@@ -632,8 +639,8 @@ int crx_5k_submit(void *source,uint32_t pitch,uint32_t x,uint32_t y,
     struct crx_encode_descriptor *j=&crx_5k_results[i].job;
     memset(j,0,sizeof(*j));
     j->type=crx_lossy ? 9 : 0; j->split_path=crx_lossy ? 0 : 1;
-    j->width=w; j->height=h; j->bits_per_pixel=14;
-    j->source=(uint32_t)source+y*pitch+x*14/8; j->stride_pixels=5376;
+    j->width=w; j->height=h; j->bits_per_pixel=crx_bits;
+    j->source=(uint32_t)source+y*pitch+x*crx_bits/8; j->stride_pixels=5376;
     crx_5k_results[i].handle=0; crx_5k_results[i].count=0;
     crx_5k_results[i].rejected=0;
     while (take_semaphore_now(crx_5k_results[i].sem)==0) {}

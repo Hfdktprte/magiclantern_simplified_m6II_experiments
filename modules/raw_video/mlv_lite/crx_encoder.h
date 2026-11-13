@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-void crx_encoder_begin(int lossy);
+void crx_encoder_begin(int lossy, int bits);
 void crx_encoder_end(void);
 
 int crx_encode_frame(

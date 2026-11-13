@@ -209,24 +209,28 @@ static CONFIG_INT("raw.output_format", output_format, 3);
 #define OUTPUT_10BIT_UNCOMPRESSED 2
 #define OUTPUT_14BIT_LOSSLESS 3
 #define OUTPUT_12BIT_LOSSLESS 4
-/* M6II previously exposed only 0..3; its new fifth choice uses Canon C-RAW. */
+/* Preserve existing M6II format indices in saved configurations. */
 #define OUTPUT_M6II_14BIT_LOSSY 4
+#define OUTPUT_M6II_12BIT_LOSSLESS 5
 #define OUTPUT_AUTO_BIT_LOSSLESS 5
 #define OUTPUT_COMPRESSION (output_format>2)
 #define OUTPUT_M6II_CRX \
-    (cam_m6ii && (output_format == OUTPUT_14BIT_LOSSLESS || output_format == OUTPUT_M6II_14BIT_LOSSY))
+    (cam_m6ii && (output_format == OUTPUT_14BIT_LOSSLESS || output_format == OUTPUT_M6II_14BIT_LOSSY || output_format == OUTPUT_M6II_12BIT_LOSSLESS))
 #define M6II_CRX_PACK_CONTROL    0xD0422224u
 #define M6II_CRX_PHOTO_PACK_MODE 0xC0000021u
 
 static volatile int m6ii_crx_pack_requested;
 static uint32_t m6ii_crx_saved_pack_mode;
+static uint32_t m6ii_crx_pack_mode;
+static volatile int crx_5k_depth, crx_5k_depth_ready;
 
 static int m6ii_crx_enable_pack(void)
 {
     m6ii_crx_saved_pack_mode = MEM(M6II_CRX_PACK_CONTROL);
     m6ii_crx_pack_requested = 1;
-    MEM(M6II_CRX_PACK_CONTROL) = M6II_CRX_PHOTO_PACK_MODE;
-    return MEM(M6II_CRX_PACK_CONTROL) == M6II_CRX_PHOTO_PACK_MODE;
+    m6ii_crx_pack_mode = output_format==OUTPUT_M6II_12BIT_LOSSLESS ? 0xC0000011u : M6II_CRX_PHOTO_PACK_MODE;
+    MEM(M6II_CRX_PACK_CONTROL) = m6ii_crx_pack_mode;
+    return MEM(M6II_CRX_PACK_CONTROL) == m6ii_crx_pack_mode;
 }
 
 static void m6ii_crx_disable_pack(void)
@@ -243,7 +247,7 @@ static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 /* "fake" lower bit depths using digital gain (for lossless JPEG) */
 //static const int bpp_digi_gain[] = { 14, 14, 14, 14, 12, 11, 10,  9,  8 };
 
-#define BPP     bpp_container[output_format]
+#define BPP     ((cam_m6ii && output_format==OUTPUT_M6II_12BIT_LOSSLESS) ? 12 : bpp_container[output_format])
 #define BPP_D   (raw_digital_gain_ok() ? bpp_digital_gain() : 14)
 
 static int bpp_digital_gain()
@@ -1533,7 +1537,20 @@ static REQUIRES(settings_sem)
 int setup_bit_depth()
 {
     if (m6ii_5k_enabled)
-        return OUTPUT_M6II_CRX && raw_info.bits_per_pixel==14 && m6ii_5k_source_valid();
+    {
+        if (!OUTPUT_M6II_CRX || !m6ii_5k_source_valid()) return 0;
+        if (BPP==12)
+        {
+            /* Review's ch1 depth/pitch change, at readout completion. Wait
+             * for a complete frame at the requested depth before recording. */
+            crx_5k_depth_ready=0;crx_5k_depth=12;
+            for (int t=0;t<50 && !crx_5k_depth_ready;t++) msleep(10);
+            if (!crx_5k_depth_ready) return 0;
+            raw_info.bits_per_pixel=12;raw_info.pitch=M6II_5K_WIDTH*12/8;
+            raw_info.frame_size=raw_info.pitch*raw_info.height;
+        }
+        return raw_info.bits_per_pixel==BPP;
+    }
     int requested_bpp = BPP;
 
     raw_lv_request_bpp(requested_bpp);
@@ -1558,6 +1575,18 @@ int setup_bit_depth()
 static REQUIRES(settings_sem)
 void restore_bit_depth()
 {
+    if (crx_5k_depth)
+    {
+        crx_5k_depth=0;crx_5k_depth_ready=0;
+        /* All native encoder readers have drained before this restoration. */
+        if ((MEM(0x4962Cu)&255)==8)
+        {
+            MEM(0xD0422124u)=(MEM(0xD0422124u)&~0x30u)|0x20u;
+            MEM(0xD042005Cu)=M6II_5K_PITCH;
+        }
+        raw_info.bits_per_pixel=14;raw_info.pitch=M6II_5K_PITCH;
+        raw_info.frame_size=raw_info.pitch*raw_info.height;
+    }
     if (m6ii_5k_enabled || m6ii_5k_transition) return;
     m6ii_crx_disable_pack();
     raw_lv_request_bpp(14);
@@ -1705,7 +1734,7 @@ static MENU_UPDATE_FUNC(resolution_update)
     if (m6ii_5k_selected)
     {
         MENU_SET_VALUE("%dx%d",width,height);
-        MENU_SET_HELP("5K Stream: %s crop at 23.976 fps. Change Aspect ratio below.",aspect_ratio_choices[aspect_ratio_index]);
+        MENU_SET_HELP("5K mode: %s crop at 23.976 fps. Change Aspect ratio below.",aspect_ratio_choices[aspect_ratio_index]);
         return;
     }
     if (!raw_video_enabled || !lv)
@@ -3656,7 +3685,7 @@ static void compress_task()
 
             if (OUTPUT_M6II_CRX)
             {
-                crx_encoder_begin(output_format == OUTPUT_M6II_14BIT_LOSSY);
+                crx_encoder_begin(output_format == OUTPUT_M6II_14BIT_LOSSY, BPP);
                 if (crx_5k_take) crx_5k_ready=crx_5k_prepare(crx_5k_result_ready) ? 1 : -1;
             }
 
@@ -3749,7 +3778,7 @@ static void compress_task()
                     crx_error=crx_5k_collect(fullsize_index,out_ptr,
                         max_frame_size-VIDF_HDR_SIZE-4,&crx_size);
                 }
-                else if (raw_info.bits_per_pixel != 14u)
+                else if (raw_info.bits_per_pixel != BPP)
                 {
                     crx_error = -17;
                 }
@@ -4109,7 +4138,20 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     hack_liveview_vsync();
 
     if (m6ii_crx_pack_requested)
-        MEM(M6II_CRX_PACK_CONTROL) = M6II_CRX_PHOTO_PACK_MODE;
+        MEM(M6II_CRX_PACK_CONTROL) = m6ii_crx_pack_mode;
+
+    if (crx_5k_depth && m6ii_5k_enabled)
+    {
+        int bits=m6ii_5k_bits();
+        uint32_t pitch=MEM(0xD042005Cu);
+        crx_5k_depth_ready=bits==crx_5k_depth && pitch==M6II_5K_WIDTH*crx_5k_depth/8;
+        if (!crx_5k_depth_ready)
+        {
+            MEM(0xD0422124u)=(MEM(0xD0422124u)&~0x30u)|0x10u;
+            MEM(0xD042005Cu)=M6II_5K_WIDTH*12/8;
+            if (RAW_IS_RECORDING) buffer_full=1; /* never encode a reset-depth frame */
+        }
+    }
 
     /* panning window is updated when recording, but also when not recording */
     panning_update();
@@ -4977,7 +5019,7 @@ void raw_video_rec_task(uint32_t card_index)
     if (m6ii_5k_transition) return;
     if (m6ii_5k_selected && !m6ii_5k_enabled)
     {
-        NotifyBox(4000,"5K Stream requires Canon 4K 23.98 at 1x");
+        NotifyBox(4000,"5K mode requires Canon 4K 23.98 at 1x");
         return;
     }
     if (m6ii_5k_enabled && (!OUTPUT_M6II_CRX || pre_record || rec_trigger ||
@@ -6664,14 +6706,15 @@ static unsigned int raw_rec_init()
     else if (cam_m6ii)
     {
         static const char *formats[] = {
-            "14-bit", "12-bit", "10-bit", "14-bit lossless", "14-bit lossy"
+            "14-bit", "12-bit", "10-bit", "14-bit lossless", "14-bit lossy", "12-bit lossless"
         };
         raw_video_menu->children[2].choices = formats;
-        raw_video_menu->children[2].max = OUTPUT_M6II_14BIT_LOSSY;
+        raw_video_menu->children[2].max = OUTPUT_M6II_12BIT_LOSSLESS;
         raw_video_menu->children[2].help2 =
             "14-bit, 12-bit and 10-bit uncompressed.\n"
-            "14-bit lossless CRX or lossy C-RAW; both retain 14-bit RAW input.";
-        if (output_format > OUTPUT_M6II_14BIT_LOSSY)
+            "14/12-bit lossless CRX, or 14-bit lossy C-RAW.\n"
+            "12-bit lossless packs 12-bit input; the two lowest sensor bits are trimmed.";
+        if (output_format > OUTPUT_M6II_12BIT_LOSSLESS)
             output_format = OUTPUT_14BIT_NATIVE;
     }
 

@@ -40,6 +40,7 @@ struct crx_manager_widths
 };
 static uint32_t lossy_width, lossy_height;
 static uint32_t crx_mode_mask;
+static uint32_t crx_decode_bits;
 static int crx_set_decode_width(struct crx_manager_widths *state,
                                 uint32_t width, uint32_t decoded_length, uint32_t height, int lossy)
 {
@@ -83,6 +84,7 @@ void m6ii_crx_decoder_begin(void)
 
     crx_session_manager = crx_decoder_manager();
     crx_mode_mask = 0;
+    crx_decode_bits = 0;
     lossy_width = lossy_height = 0;
     if (!crx_session_manager)
         return;
@@ -223,7 +225,7 @@ static void crx_cmp1(uint8_t *p, uint32_t width, uint32_t height)
 
 int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
                             void *dst, uint32_t dst_capacity,
-                            uint32_t width, uint32_t height)
+                            uint32_t width, uint32_t height, uint32_t bits)
 {
     uint32_t actual_length, decoded_length, status;
     uint32_t source_length, source_offset = 0, levels = 0, tiles = 1;
@@ -239,10 +241,10 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
 
     if (!is_camera("M6II", "1.1.1") || !compressed || !dst ||
         !width || !height || width > 8192 || height > 8192 ||
-        (width & 7u) || (height & 1u))
+        (width & 7u) || (height & 1u) || (bits!=12 && bits!=14))
         return -1;
 
-    decoded_length = width * height * 14u / 8u;
+    decoded_length = width * height * bits / 8u;
     if (decoded_length > dst_capacity || compressed_size > decoded_length + 515u)
         return -2; /* Destination genuinely too small. */
 
@@ -254,7 +256,7 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
         if (be32(source + 8) != width ||
             be32(source + 12) != height)
             return -31; /* CMP1/RAWI dimensions differ. */
-        if (source[24] != 14u)
+        if (source[24] != bits)
             return -32; /* Unsupported precision. */
         /* Preserve native full C-RAW's encType=3, levels=3 (0x33). */
         if (source[26] != 0 && source[26] != 3 && source[26] != 0x33) return -35;
@@ -265,6 +267,7 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
         source_offset = CMP1_LENGTH;
     }
 
+    if (bits==12 && (!cmp1_from_frame || levels)) return -32;
     source_length = compressed_size - source_offset;
     {
         int validation;
@@ -323,6 +326,12 @@ int m6ii_crx_decompress_raw(const void *compressed, uint32_t compressed_size,
         fio_free(cmp1);
         return geo_result;
     }
+    if (bits==12 && crx_decode_bits!=bits && geometry.manager)
+    {
+        geometry.manager[0x138u/4u+4]=0; /* full RAW lossless decoder */
+        crx_mode_mask|=1u<<4;
+    }
+    crx_decode_bits=bits;
     status = ROM_START_INNER(
         UNCACHEABLE(decode_source), actual_length,
         UNCACHEABLE(dst), width, 0, 0,
