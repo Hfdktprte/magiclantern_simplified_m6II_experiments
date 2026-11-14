@@ -99,10 +99,8 @@ static int(*mlv_lite_raw_histogram_region)(int *, int *, int *, int *) =
  * raw_*_pixel helpers assume Canon's legacy 14-bit raw_pixblock layout, so
  * read the packed stream directly (same packing used by M6 II RAW zebras).
  */
-static inline uint16_t m6ii_raw_hist_get_pixel(int x, int y)
+static inline uint16_t m6ii_raw_hist_get_pixel(int x, int y, int bpp)
 {
-    int bpp = raw_info.bits_per_pixel;
-
     if (bpp != 10 && bpp != 12 && bpp != 14)
         return 0;
 
@@ -112,7 +110,7 @@ static inline uint16_t m6ii_raw_hist_get_pixel(int x, int y)
 
     const uint8_t *row = (const uint8_t *)raw_info.buffer + y * raw_info.pitch;
     if (m6ii_5k_transition) return 0;
-    if (m6ii_5k_enabled) return m6ii_5k_pixel(row,x);
+    if (m6ii_5k_enabled) return m6ii_5k_pixel_bits(row,x,bpp);
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -149,7 +147,8 @@ void FAST hist_build_raw()
     hist_build_r2ev_cache();
 
 #ifdef CONFIG_M6II
-    int bpp = raw_info.bits_per_pixel;
+    /* Snapshot packing once per pass; avoid an MMIO read for every RAW sample. */
+    int bpp = m6ii_5k_enabled ? m6ii_5k_bits() : raw_info.bits_per_pixel;
     if (bpp != 10 && bpp != 12 && bpp != 14)
         return;
 
@@ -191,10 +190,10 @@ void FAST hist_build_raw()
             if (bx + 1 >= raw_info.width || by + 1 >= raw_info.height)
                 continue;
 
-            int r = m6ii_raw_hist_get_pixel(bx,     by);
-            int g1 = m6ii_raw_hist_get_pixel(bx + 1, by);
-            int g2 = m6ii_raw_hist_get_pixel(bx,     by + 1);
-            int b = m6ii_raw_hist_get_pixel(bx + 1, by + 1);
+            int r = m6ii_raw_hist_get_pixel(bx,     by, bpp);
+            int g1 = m6ii_raw_hist_get_pixel(bx + 1, by, bpp);
+            int g2 = m6ii_raw_hist_get_pixel(bx,     by + 1, bpp);
+            int b = m6ii_raw_hist_get_pixel(bx + 1, by + 1, bpp);
 
             /* Normalize packed 10/12-bit samples to ML's 14-bit EV domain. */
             r <<= to_14bit;

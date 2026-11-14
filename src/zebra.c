@@ -722,9 +722,8 @@ static CONFIG_INT("raw.zebra", raw_zebra_enable, 2); /* 1 = always, 2 = photo on
 #endif
 
 #ifdef CONFIG_M6II
-static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
+static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y, int bpp)
 {
-    int bpp = raw_info.bits_per_pixel;
     if (bpp != 10 && bpp != 12 && bpp != 14)
         return 0;
 
@@ -734,7 +733,7 @@ static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
 
     const uint8_t *row = (const uint8_t *) raw_info.buffer + y * raw_info.pitch;
     if (m6ii_5k_transition) return 0;
-    if (m6ii_5k_enabled) return m6ii_5k_pixel(row,x);
+    if (m6ii_5k_enabled) return m6ii_5k_pixel_bits(row,x,bpp);
     int src_pos = x * bpp / 16;
     int bits_left = (bpp * x - 16 * src_pos) % 16;
     int shift_right = 16 - bpp - bits_left;
@@ -759,16 +758,16 @@ static inline uint16_t m6ii_raw_zebra_get_pixel(int x, int y)
 /* Each 8x2 or 4x2 cell samples a 2x2 Bayer block.  Per-Pixel samples
  * one RAW pixel for each displayed pixel; clipping is thresholded directly.
  * Keep the geometry transform common to all modes. */
-static inline int m6ii_raw_zebra_block_clipped(int x, int y, int white)
+static inline int m6ii_raw_zebra_block_clipped(int x, int y, int white, int bpp)
 {
     x &= ~1;
     y &= ~1;
     if (x < 0 || y < 0 || x + 1 >= raw_info.width || y + 1 >= raw_info.height)
         return 0;
 
-    return m6ii_raw_clipping_bits(m6ii_raw_zebra_get_pixel(x,y),
-        m6ii_raw_zebra_get_pixel(x+1,y),m6ii_raw_zebra_get_pixel(x,y+1),
-        m6ii_raw_zebra_get_pixel(x+1,y+1),white)!=0;
+    return m6ii_raw_clipping_bits(m6ii_raw_zebra_get_pixel(x,y, bpp),
+        m6ii_raw_zebra_get_pixel(x+1,y, bpp),m6ii_raw_zebra_get_pixel(x,y+1, bpp),
+        m6ii_raw_zebra_get_pixel(x+1,y+1, bpp),white)!=0;
 }
 
 static inline void m6ii_raw_zebra_write4(
@@ -796,7 +795,8 @@ static void FAST draw_zebras_raw_lv_m6ii()
     if (!zebra_draw || !m6ii_raw_clipping_allowed() || !raw_update_params())
         return;
 
-    int bpp = raw_info.bits_per_pixel;
+    /* Snapshot packing once per pass; avoid an MMIO read for every RAW sample. */
+    int bpp = m6ii_5k_enabled ? m6ii_5k_bits() : raw_info.bits_per_pixel;
     if (bpp != 10 && bpp != 12 && bpp != 14)
         return;
 
@@ -832,9 +832,9 @@ static void FAST draw_zebras_raw_lv_m6ii()
             if (xr >= raw_info.active_area.x1 && xr < raw_info.active_area.x2)
             {
                 if (mode == 2)
-                    clipped = m6ii_raw_zebra_get_pixel(xr, yr) >= white;
+                    clipped = m6ii_raw_zebra_get_pixel(xr, yr, bpp) >= white;
                 else
-                    clipped = m6ii_raw_zebra_block_clipped(xr, yr, white);
+                    clipped = m6ii_raw_zebra_block_clipped(xr, yr, white, bpp);
             }
 
             if (mode == 2)
